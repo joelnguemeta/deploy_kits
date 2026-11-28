@@ -8,13 +8,18 @@
     - name: Gather service facts
       ansible.builtin.service_facts:
 
-    - name: Verify nginx and postgresql services are running and enabled
+    - name: Verify Nginx and PostgreSQL services are enabled and running
       ansible.builtin.assert:
         that:
           - ansible_facts.services["nginx.service"].state == "running"
           - ansible_facts.services["nginx.service"].status == "enabled"
-          - ansible_facts.services["postgresql.service"].state == "running"
           - ansible_facts.services["postgresql.service"].status == "enabled"
+          - ansible_facts.services["postgresql@16-main.service"].state == "running"
+
+    - name: Verify PostgreSQL accepts local connections
+      ansible.builtin.command:
+        cmd: pg_isready -h localhost
+      changed_when: false
 
     - name: Stat /opt/apps directory
       ansible.builtin.stat:
