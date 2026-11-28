@@ -1,0 +1,270 @@
+name: CI · Release Build
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Application name (matches deploykit.yml app.name)"
+        required: false
+        default: "app_alpha"
+        type: string
+      release_id:
+        description: "Optional explicit release identifier (defaults to run-based ID)"
+        required: false
+        default: ""
+        type: string
+      backend_dir:
+        description: "Path to the Django backend directory"
+        required: false
+        default: "examples/sample_app/backend"
+        type: string
+      frontend_dir:
+        description: "Path to the React frontend project directory"
+        required: false
+        default: "examples/sample_app/frontend"
+        type: string
+      frontend_dist_dir:
+        description: "Path to the compiled React output directory"
+        required: false
+        default: "examples/sample_app/frontend/dist"
+        type: string
+      backend_revision:
+        description: "Optional backend Git revision (defaults to current commit SHA)"
+        required: false
+        default: ""
+        type: string
+      frontend_revision:
+        description: "Optional frontend Git revision (defaults to current commit SHA)"
+        required: false
+        default: ""
+        type: string
+  workflow_call:
+    inputs:
+      app_name:
+        required: false
+        default: "app_alpha"
+        type: string
+      release_id:
+        required: false
+        default: ""
+        type: string
+      backend_dir:
+        required: false
+        default: "examples/sample_app/backend"
+        type: string
+      frontend_dir:
+        required: false
+        default: "examples/sample_app/frontend"
+        type: string
+      frontend_dist_dir:
+        required: false
+        default: "examples/sample_app/frontend/dist"
+        type: string
+      backend_revision:
+        required: false
+        default: ""
+        type: string
+      frontend_revision:
+        required: false
+        default: ""
+        type: string
+    outputs:
+      artifact_name:
+        description: "Uploaded GitHub Actions artifact name"
+        value: ${{ jobs.build-release.outputs.artifact_name }}
+      archive_filename:
+        description: "Archive filename inside the artifact"
+        value: ${{ jobs.build-release.outputs.archive_filename }}
+      app_name:
+        description: "Application name embedded in manifest.json"
+        value: ${{ jobs.build-release.outputs.app_name }}
+      release_id:
+        description: "Release identifier embedded in manifest.json"
+        value: ${{ jobs.build-release.outputs.release_id }}
+      backend_revision:
+        description: "Backend Git revision embedded in manifest.json"
+        value: ${{ jobs.build-release.outputs.backend_revision }}
+      frontend_revision:
+        description: "Frontend Git revision embedded in manifest.json"
+        value: ${{ jobs.build-release.outputs.frontend_revision }}
+      sha256:
+        description: "Expected SHA-256 hex digest of the release archive"
+        value: ${{ jobs.build-release.outputs.sha256 }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Required quality & distribution checks
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies (dev + ansible)
+        run: uv sync --locked --group ansible
+
+      - name: Ruff format & lint
+        run: |
+          uv run --no-sync ruff format --check src tests scripts
+          uv run --no-sync ruff check src tests scripts
+
+      - name: Type check (ty)
+        run: uv run --no-sync ty check src tests scripts
+
+      - name: Unit tests (pytest)
+        run: uv run --no-sync pytest -v
+
+      - name: Ansible lint
+        env:
+          ANSIBLE_ROLES_PATH: src/deploykit/ansible/roles
+        run: uv run --no-sync ansible-lint src/deploykit/ansible
+
+      - name: Build & verify wheel distribution
+        run: |
+          uv build --wheel --out-dir dist-wheel
+          WHEEL_PATH="$(find dist-wheel -maxdepth 1 -name '*.whl' | head -n 1)"
+          test -n "$WHEEL_PATH"
+          uv run --no-sync python scripts/verify_wheel.py --check-missing-bootstrap "$WHEEL_PATH" examples/deploykit.yml
+
+  build-release:
+    name: Build React & package Django + React release
+    needs: [checks]
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      archive_filename: ${{ steps.package.outputs.archive_filename }}
+      app_name: ${{ steps.package.outputs.app_name }}
+      release_id: ${{ steps.package.outputs.release_id }}
+      backend_revision: ${{ steps.package.outputs.backend_revision }}
+      frontend_revision: ${{ steps.package.outputs.frontend_revision }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install DeployKit (locked)
+        run: uv sync --locked
+
+      - name: Build React frontend
+        env:
+          FRONTEND_DIR: ${{ inputs.frontend_dir || 'examples/sample_app/frontend' }}
+        run: |
+          cd "$FRONTEND_DIR"
+          if [ -f package-lock.json ]; then
+            npm ci
+          fi
+          npm run build
+
+      - name: Package Django + React release archive
+        id: package
+        env:
+          APP_NAME: ${{ inputs.app_name || 'app_alpha' }}
+          INPUT_RELEASE_ID: ${{ inputs.release_id || '' }}
+          BACKEND_DIR: ${{ inputs.backend_dir || 'examples/sample_app/backend' }}
+          FRONTEND_DIST_DIR: ${{ inputs.frontend_dist_dir || 'examples/sample_app/frontend/dist' }}
+          BACKEND_REV: ${{ inputs.backend_revision || github.sha }}
+          FRONTEND_REV: ${{ inputs.frontend_revision || github.sha }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          RELEASE_ID="${INPUT_RELEASE_ID:-run-${GITHUB_RUN_ID}-${SHORT_SHA}}"
+          ARCHIVE_FILENAME="${APP_NAME}-${RELEASE_ID}.tar.gz"
+          ARTIFACT_NAME="release-${APP_NAME}-${RELEASE_ID}"
+          mkdir -p release-out
+
+          JSON_OUT="$(uv run --no-sync deploykit package \
+            --app "$APP_NAME" \
+            --release-id "$RELEASE_ID" \
+            --backend-rev "$BACKEND_REV" \
+            --frontend-rev "$FRONTEND_REV" \
+            --backend-dir "$BACKEND_DIR" \
+            --frontend-dir "$FRONTEND_DIST_DIR" \
+            --output "release-out/${ARCHIVE_FILENAME}" \
+            --json)"
+
+          SHA256="$(printf '%s' "$JSON_OUT" | uv run --no-sync python -c 'import json, sys; print(json.load(sys.stdin)["sha256"])')"
+          printf '%s  %s\n' "$SHA256" "$ARCHIVE_FILENAME" > "release-out/${ARCHIVE_FILENAME}.sha256"
+
+          {
+            echo "artifact_name=${ARTIFACT_NAME}"
+            echo "archive_filename=${ARCHIVE_FILENAME}"
+            echo "app_name=${APP_NAME}"
+            echo "release_id=${RELEASE_ID}"
+            echo "backend_revision=${BACKEND_REV}"
+            echo "frontend_revision=${FRONTEND_REV}"
+            echo "sha256=${SHA256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: |
+            release-out/${{ steps.package.outputs.archive_filename }}
+            release-out/${{ steps.package.outputs.archive_filename }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-artifact:
+    name: Download & verify published release SHA-256
+    needs: [build-release]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifact from build job
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build-release.outputs.artifact_name }}
+          path: downloaded-release
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install DeployKit (locked)
+        run: uv sync --locked
+
+      - name: Verify downloaded archive digest and manifest match build outputs
+        env:
+          ARCHIVE_FILENAME: ${{ needs.build-release.outputs.archive_filename }}
+          EXPECTED_SHA256: ${{ needs.build-release.outputs.sha256 }}
+          APP_NAME: ${{ needs.build-release.outputs.app_name }}
+          RELEASE_ID: ${{ needs.build-release.outputs.release_id }}
+          BACKEND_REV: ${{ needs.build-release.outputs.backend_revision }}
+          FRONTEND_REV: ${{ needs.build-release.outputs.frontend_revision }}
+        run: |
+          (cd downloaded-release && sha256sum -c "${ARCHIVE_FILENAME}.sha256")
+          uv run --no-sync python scripts/verify_release_artifact.py \
+            --archive "downloaded-release/${ARCHIVE_FILENAME}" \
+            --sha256 "$EXPECTED_SHA256" \
+            --app "$APP_NAME" \
+            --release-id "$RELEASE_ID" \
+            --backend-rev "$BACKEND_REV" \
+            --frontend-rev "$FRONTEND_REV"
