@@ -15,7 +15,7 @@
     group: root
     mode: "0644"
     content: |
-      d {{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }} 0750 {{ gunicorn_app_name }} {{ gunicorn_app_name }} -
+      d {{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }} 0770 {{ gunicorn_app_name }} {{ gunicorn_app_name }} -
       a+ {{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }} - - - - u:{{ gunicorn_app_www_user }}:rwx,d:u:{{ gunicorn_app_www_user }}:rwx
   notify: Apply systemd-tmpfiles for Gunicorn runtime socket directory
 
@@ -25,7 +25,7 @@
     state: directory
     owner: "{{ gunicorn_app_name }}"
     group: "{{ gunicorn_app_name }}"
-    mode: "0750"
+    mode: "0770"
 
 - name: Grant Nginx access ACL on application socket directory
   ansible.posix.acl:
