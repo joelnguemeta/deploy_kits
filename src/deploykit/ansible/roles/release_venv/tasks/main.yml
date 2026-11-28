@@ -1,0 +1,123 @@
+---
+- name: Validate release virtualenv parameters
+  ansible.builtin.assert:
+    that:
+      - release_venv_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_venv_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+    fail_msg: "Invalid release_venv parameters (app_name or release_id)."
+
+- name: Compute release virtualenv paths
+  ansible.builtin.set_fact:
+    release_venv_release_dir: >-
+      {{ release_venv_apps_root }}/{{ release_venv_app_name }}/releases/{{ release_venv_release_id }}
+    release_venv_dir: >-
+      {{ release_venv_apps_root }}/{{ release_venv_app_name }}/releases/{{ release_venv_release_id }}/.venv
+    release_venv_backend_dir: >-
+      {{ release_venv_apps_root }}/{{ release_venv_app_name }}/releases/{{ release_venv_release_id }}/backend
+    release_venv_ready_file: >-
+      {{ release_venv_apps_root }}/{{ release_venv_app_name }}/releases/{{ release_venv_release_id }}/.venv.ready
+
+- name: Check that prepared release backend directory exists
+  ansible.builtin.stat:
+    path: "{{ release_venv_backend_dir }}"
+  register: release_venv_backend_stat
+
+- name: Assert prepared release backend directory exists
+  ansible.builtin.assert:
+    that:
+      - release_venv_backend_stat.stat.exists
+      - release_venv_backend_stat.stat.isdir
+    fail_msg: "Prepared release backend directory not found: {{ release_venv_backend_dir }}"
+
+- name: Check if release virtualenv is already marked ready
+  ansible.builtin.stat:
+    path: "{{ release_venv_ready_file }}"
+  register: release_venv_ready_stat
+
+- name: Build final virtualenv and install declared dependencies
+  when: not release_venv_ready_stat.stat.exists
+  block:
+    - name: Check for backend requirements.txt
+      ansible.builtin.stat:
+        path: "{{ release_venv_backend_dir }}/requirements.txt"
+      register: release_venv_req_stat
+
+    - name: Check for backend pyproject.toml
+      ansible.builtin.stat:
+        path: "{{ release_venv_backend_dir }}/pyproject.toml"
+      register: release_venv_pyproject_stat
+
+    - name: Assert a supported Python dependency manifest exists
+      ansible.builtin.assert:
+        that:
+          - release_venv_req_stat.stat.exists or release_venv_pyproject_stat.stat.exists
+        fail_msg: >-
+          No requirements.txt or pyproject.toml found in {{ release_venv_backend_dir }}.
+
+    - name: Remove incomplete virtualenv directory before recreating at final path
+      ansible.builtin.file:
+        path: "{{ release_venv_dir }}"
+        state: absent
+
+    - name: Create release virtualenv at its final execution path
+      ansible.builtin.command:
+        argv:
+          - "{{ release_venv_python_bin }}"
+          - -m
+          - venv
+          - "{{ release_venv_dir }}"
+      changed_when: true
+
+    - name: Install Python dependencies from requirements.txt
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [release_venv_dir ~ '/bin/pip', 'install', '--no-cache-dir']
+            + release_venv_pip_extra_args
+            + ['-r', release_venv_backend_dir ~ '/requirements.txt']
+          }}
+      when: release_venv_req_stat.stat.exists
+      changed_when: true
+
+    - name: Install Python dependencies from pyproject.toml
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [release_venv_dir ~ '/bin/pip', 'install', '--no-cache-dir']
+            + release_venv_pip_extra_args
+            + [release_venv_backend_dir]
+          }}
+      when:
+        - not release_venv_req_stat.stat.exists
+        - release_venv_pyproject_stat.stat.exists
+      changed_when: true
+
+    - name: Pre-compile backend bytecode so read-only app user starts cleanly
+      ansible.builtin.command:
+        argv:
+          - "{{ release_venv_dir }}/bin/python"
+          - -m
+          - compileall
+          - -q
+          - "{{ release_venv_backend_dir }}"
+      changed_when: true
+
+    - name: Lock ownership and read-only group permissions on virtualenv and backend
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: "{{ release_venv_app_name }}"
+        mode: "u=rwX,g=rX,o="
+        recurse: true
+      loop:
+        - "{{ release_venv_dir }}"
+        - "{{ release_venv_backend_dir }}"
+
+    - name: Mark release virtualenv as ready
+      ansible.builtin.copy:
+        dest: "{{ release_venv_ready_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "ready\n"

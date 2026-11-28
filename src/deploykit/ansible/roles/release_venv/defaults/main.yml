@@ -1,0 +1,6 @@
+---
+release_venv_app_name: ""
+release_venv_release_id: ""
+release_venv_apps_root: /opt/apps
+release_venv_python_bin: python3
+release_venv_pip_extra_args: []

@@ -31,6 +31,9 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/release_prepare/files/verify_and_extract.py",
     "roles/release_prepare/meta/main.yml",
     "roles/release_prepare/tasks/main.yml",
+    "roles/release_venv/defaults/main.yml",
+    "roles/release_venv/meta/main.yml",
+    "roles/release_venv/tasks/main.yml",
 )
 
 
