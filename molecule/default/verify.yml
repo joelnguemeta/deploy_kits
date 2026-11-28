@@ -1,5 +1,5 @@
 ---
-- name: Verify Ubuntu 24.04 shared base stack
+- name: Verify Ubuntu 24.04 shared base stack and A/B application isolation
   hosts: all
   become: true
   gather_facts: true
@@ -72,3 +72,92 @@
       ansible.builtin.command:
         cmd: python3 -m venv --help
       changed_when: false
+
+    # --- Issue #15: A/B account, secrets, and persistent media isolation ---
+    - name: Verify app_alpha can read its own .env secrets file
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "cat /opt/apps/app_alpha/shared/.env"
+      register: alpha_own_env
+      changed_when: false
+
+    - name: Assert app_alpha reads its own environment content
+      ansible.builtin.assert:
+        that:
+          - "'APP_MARKER=alpha' in alpha_own_env.stdout"
+
+    - name: Verify app_alpha cannot read app_beta .env secrets file
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "cat /opt/apps/app_beta/shared/.env"
+      register: alpha_read_beta_env
+      failed_when: false
+      changed_when: false
+
+    - name: Verify app_alpha cannot list app_beta root directory
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "ls /opt/apps/app_beta"
+      register: alpha_list_beta
+      failed_when: false
+      changed_when: false
+
+    - name: Verify www-data cannot read app_alpha .env secrets file
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "cat /opt/apps/app_alpha/shared/.env"
+      register: www_read_alpha_env
+      failed_when: false
+      changed_when: false
+
+    - name: Verify app_alpha cannot modify its own .env secrets file
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "printf 'TAMPER=1\n' >> /opt/apps/app_alpha/shared/.env"
+      register: alpha_write_env
+      failed_when: false
+      changed_when: false
+
+    - name: Assert cross-app and www-data secret isolation holds
+      ansible.builtin.assert:
+        that:
+          - alpha_read_beta_env.rc != 0
+          - "'beta-test-secret-only' not in alpha_read_beta_env.stdout"
+          - alpha_list_beta.rc != 0
+          - www_read_alpha_env.rc != 0
+          - "'alpha-test-secret-only' not in www_read_alpha_env.stdout"
+          - alpha_write_env.rc != 0
+
+    - name: Write a persistent media file as app_alpha
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "printf 'persisted-media-v1' > /opt/apps/app_alpha/shared/media/avatar.txt"
+      changed_when: false
+
+    - name: Verify www-data can read uploaded media file from app_alpha
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "cat /opt/apps/app_alpha/shared/media/avatar.txt"
+      register: www_read_media
+      changed_when: false
+
+    - name: Verify app_beta cannot read app_alpha media file
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_beta -c "cat /opt/apps/app_alpha/shared/media/avatar.txt"
+      register: beta_read_alpha_media
+      failed_when: false
+      changed_when: false
+
+    - name: Re-run app_isolation role on app_alpha to verify media persistence
+      ansible.builtin.include_role:
+        name: app_isolation
+      vars:
+        app_isolation_name: app_alpha
+        app_isolation_env_content: |
+          DJANGO_SECRET_KEY=alpha-test-secret-only
+          APP_MARKER=alpha
+
+    - name: Read app_alpha media file after re-provisioning
+      ansible.builtin.slurp:
+        src: /opt/apps/app_alpha/shared/media/avatar.txt
+      register: persisted_media
+
+    - name: Assert media readability, isolation, and persistence after re-provisioning
+      ansible.builtin.assert:
+        that:
+          - www_read_media.stdout == "persisted-media-v1"
+          - beta_read_alpha_media.rc != 0
+          - (persisted_media.content | b64decode) == "persisted-media-v1"

@@ -1,3 +1,19 @@
 ---
-- name: Converge using the bundled bootstrap playbook
+- name: Converge shared Ubuntu 24.04 base stack
   ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/bootstrap.yml
+
+- name: Provision application A (app_alpha)
+  ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/provision.yml
+  vars:
+    app_name: app_alpha
+    app_env_content: |
+      DJANGO_SECRET_KEY=alpha-test-secret-only
+      APP_MARKER=alpha
+
+- name: Provision application B (app_beta)
+  ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/provision.yml
+  vars:
+    app_name: app_beta
+    app_env_content: |
+      DJANGO_SECRET_KEY=beta-test-secret-only
+      APP_MARKER=beta

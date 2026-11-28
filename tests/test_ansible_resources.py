@@ -60,4 +60,18 @@ def test_nginx_reject_template_returns_444() -> None:
 
 def test_required_ansible_files_include_bootstrap_and_base_templates() -> None:
     assert "playbooks/bootstrap.yml" in REQUIRED_ANSIBLE_FILES
+    assert "playbooks/provision.yml" in REQUIRED_ANSIBLE_FILES
     assert "roles/base/templates/nginx_default_reject.conf.j2" in REQUIRED_ANSIBLE_FILES
+    assert "roles/app_isolation/tasks/main.yml" in REQUIRED_ANSIBLE_FILES
+
+
+def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
+    playbook = get_playbook("provision.yml")
+    content = yaml.safe_load(playbook.read_text(encoding="utf-8"))
+
+    assert isinstance(content, list)
+    assert len(content) == 1
+    play = content[0]
+    assert play["become"] is True
+    role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
+    assert "app_isolation" in role_names

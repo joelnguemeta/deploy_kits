@@ -1,0 +1,5 @@
+---
+app_isolation_name: ""
+app_isolation_apps_root: /opt/apps
+app_isolation_www_user: www-data
+app_isolation_env_content: ""

@@ -1,0 +1,28 @@
+---
+- name: Provision isolated application environment on Ubuntu 24.04
+  hosts: all
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Verify target OS is Ubuntu 24.04
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version == "24.04"
+        fail_msg: >-
+          DeployKit V1 requires Ubuntu 24.04.
+          Detected: {{ ansible_distribution }} {{ ansible_distribution_version }}.
+
+    - name: Verify application name is provided
+      ansible.builtin.assert:
+        that:
+          - app_name is defined
+          - app_name | string | length > 0
+        fail_msg: "Variable 'app_name' is required to provision an application."
+
+  roles:
+    - role: app_isolation
+      vars:
+        app_isolation_name: "{{ app_name }}"
+        app_isolation_env_content: "{{ app_env_content | default('') }}"
