@@ -18,6 +18,9 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/app_isolation/defaults/main.yml",
     "roles/app_isolation/meta/main.yml",
     "roles/app_isolation/tasks/main.yml",
+    "roles/postgresql_app/defaults/main.yml",
+    "roles/postgresql_app/meta/main.yml",
+    "roles/postgresql_app/tasks/main.yml",
 )
 
 

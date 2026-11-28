@@ -1,0 +1,71 @@
+---
+- name: Validate PostgreSQL role and database identifiers
+  ansible.builtin.assert:
+    that:
+      - postgresql_app_db_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - postgresql_app_db_user is match('^[a-z][a-z0-9_]{1,29}$')
+      - postgresql_app_db_password | string | length > 0
+    fail_msg: "Invalid PostgreSQL role/database name or missing postgresql_app_db_password."
+  no_log: true
+
+- name: Ensure isolated PostgreSQL role exists
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_user:
+    name: "{{ postgresql_app_db_user }}"
+    password: "{{ postgresql_app_db_password }}"
+    role_attr_flags: NOSUPERUSER,NOCREATEDB,NOCREATEROLE,NOINHERIT,LOGIN
+    state: present
+  no_log: true
+
+- name: Ensure isolated PostgreSQL database exists
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_db:
+    name: "{{ postgresql_app_db_name }}"
+    owner: "{{ postgresql_app_db_user }}"
+    encoding: UTF-8
+    template: template0
+    state: present
+
+- name: Revoke public CONNECT and TEMPORARY privileges on application database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    login_db: "{{ postgresql_app_db_name }}"
+    type: database
+    privs: CONNECT,TEMPORARY
+    roles: PUBLIC
+    state: absent
+
+- name: Grant CONNECT and TEMPORARY privileges on application database to its owner
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    login_db: "{{ postgresql_app_db_name }}"
+    type: database
+    privs: CONNECT,TEMPORARY
+    roles: "{{ postgresql_app_db_user }}"
+    state: present
+
+- name: Revoke public privileges on public schema in application database
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    login_db: "{{ postgresql_app_db_name }}"
+    type: schema
+    objs: public
+    privs: ALL
+    roles: PUBLIC
+    state: absent
+
+- name: Grant full privileges on public schema to application role
+  become: true
+  become_user: postgres
+  community.postgresql.postgresql_privs:
+    login_db: "{{ postgresql_app_db_name }}"
+    type: schema
+    objs: public
+    privs: ALL
+    roles: "{{ postgresql_app_db_user }}"
+    state: present

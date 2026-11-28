@@ -1,0 +1,5 @@
+---
+postgresql_app_name: ""
+postgresql_app_db_name: "{{ postgresql_app_name }}"
+postgresql_app_db_user: "{{ postgresql_app_name }}"
+postgresql_app_db_password: ""

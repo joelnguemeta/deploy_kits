@@ -161,3 +161,46 @@
           - www_read_media.stdout == "persisted-media-v1"
           - beta_read_alpha_media.rc != 0
           - (persisted_media.content | b64decode) == "persisted-media-v1"
+
+    # --- Issue #16: PostgreSQL role and database isolation ---
+    - name: Verify app_alpha can connect to its own database and create/drop a table
+      ansible.builtin.command:
+        cmd: >-
+          psql -h 127.0.0.1 -U app_alpha -d app_alpha -v ON_ERROR_STOP=1
+          -c "CREATE TABLE _dk_check (id INT); DROP TABLE _dk_check;"
+      environment:
+        PGPASSWORD: alpha_test_db_password_only
+      register: alpha_own_db
+      changed_when: false
+
+    - name: Verify app_alpha is rejected when connecting to app_beta database
+      ansible.builtin.command:
+        cmd: psql -h 127.0.0.1 -U app_alpha -d app_beta -c "SELECT 1;"
+      environment:
+        PGPASSWORD: alpha_test_db_password_only
+      register: alpha_to_beta_db
+      failed_when: false
+      changed_when: false
+
+    - name: Verify app_beta is rejected when connecting to app_alpha database
+      ansible.builtin.command:
+        cmd: psql -h 127.0.0.1 -U app_beta -d app_alpha -c "SELECT 1;"
+      environment:
+        PGPASSWORD: beta_test_db_password_only
+      register: beta_to_alpha_db
+      failed_when: false
+      changed_when: false
+
+    - name: Verify app_alpha role is not a superuser
+      ansible.builtin.command:
+        cmd: su - postgres -c "psql -tAc \"SELECT rolsuper FROM pg_roles WHERE rolname = 'app_alpha';\""
+      register: alpha_rolsuper
+      changed_when: false
+
+    - name: Assert PostgreSQL cross-database isolation and non-superuser role
+      ansible.builtin.assert:
+        that:
+          - alpha_own_db.rc == 0
+          - alpha_to_beta_db.rc != 0
+          - beta_to_alpha_db.rc != 0
+          - alpha_rolsuper.stdout | trim == "f"
