@@ -7,12 +7,17 @@ from importlib.resources.abc import Traversable
 
 REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "ansible.cfg",
+    "requirements.yml",
     "playbooks/bootstrap.yml",
+    "playbooks/provision.yml",
     "roles/base/defaults/main.yml",
     "roles/base/handlers/main.yml",
     "roles/base/meta/main.yml",
     "roles/base/tasks/main.yml",
     "roles/base/templates/nginx_default_reject.conf.j2",
+    "roles/app_isolation/defaults/main.yml",
+    "roles/app_isolation/meta/main.yml",
+    "roles/app_isolation/tasks/main.yml",
 )
 
 

@@ -1,0 +1,100 @@
+---
+- name: Validate isolated application name format
+  ansible.builtin.assert:
+    that:
+      - app_isolation_name is match('^[a-z][a-z0-9_]{1,29}$')
+    fail_msg: "Invalid app_isolation_name: expected ^[a-z][a-z0-9_]{1,29}$."
+
+- name: Create dedicated system group for application
+  ansible.builtin.group:
+    name: "{{ app_isolation_name }}"
+    system: true
+    state: present
+
+- name: Create dedicated system account for application
+  ansible.builtin.user:
+    name: "{{ app_isolation_name }}"
+    group: "{{ app_isolation_name }}"
+    home: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+    system: true
+    state: present
+
+- name: Create administrative application directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: "{{ app_isolation_name }}"
+    mode: "0750"
+  loop:
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}"
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/releases"
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared"
+
+- name: Create administrative deployment state directory
+  ansible.builtin.file:
+    path: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/state"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Create persistent media directory owned by application account
+  ansible.builtin.file:
+    path: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/media"
+    state: directory
+    owner: "{{ app_isolation_name }}"
+    group: "{{ app_isolation_name }}"
+    mode: "0750"
+
+- name: Grant Nginx traverse-only ACL on application directory chain
+  ansible.posix.acl:
+    path: "{{ item }}"
+    entity: "{{ app_isolation_www_user }}"
+    etype: user
+    permissions: "--x"
+    state: present
+  loop:
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}"
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/releases"
+    - "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared"
+
+- name: Grant Nginx read-only access ACL on persistent media directory
+  ansible.posix.acl:
+    path: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/media"
+    entity: "{{ app_isolation_www_user }}"
+    etype: user
+    permissions: r-x
+    state: present
+
+- name: Grant Nginx default read-only ACL for future uploaded media files
+  ansible.posix.acl:
+    path: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/media"
+    entity: "{{ app_isolation_www_user }}"
+    etype: user
+    permissions: r-x
+    default: true
+    state: present
+
+- name: Write application secrets environment file when provided
+  ansible.builtin.copy:
+    dest: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/.env"
+    content: "{{ app_isolation_env_content }}"
+    owner: root
+    group: "{{ app_isolation_name }}"
+    mode: "0640"
+  when: app_isolation_env_content | length > 0
+  no_log: true
+
+- name: Ensure application secrets environment file exists when no content provided
+  ansible.builtin.copy:
+    dest: "{{ app_isolation_apps_root }}/{{ app_isolation_name }}/shared/.env"
+    content: ""
+    owner: root
+    group: "{{ app_isolation_name }}"
+    mode: "0640"
+    force: false
+  when: app_isolation_env_content | length == 0
+  no_log: true

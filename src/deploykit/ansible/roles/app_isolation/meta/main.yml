@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: app_isolation
+  author: deploykit
+  description: Create isolated Linux system account, directories, secrets file, and persistent media space per application.
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []

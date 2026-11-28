@@ -132,7 +132,9 @@ jobs:
       - name: Ansible lint
         env:
           ANSIBLE_ROLES_PATH: src/deploykit/ansible/roles
-        run: uv run --no-sync ansible-lint src/deploykit/ansible
+        run: |
+          uv run --no-sync ansible-galaxy collection install -r src/deploykit/ansible/requirements.yml
+          uv run --no-sync ansible-lint src/deploykit/ansible
 
       - name: Build & verify wheel distribution
         run: |
