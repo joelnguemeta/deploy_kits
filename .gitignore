@@ -11,3 +11,4 @@ build/
 !.env.example
 
 .deploykit-state/
+acceptance/.generated/
