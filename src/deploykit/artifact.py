@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from deploykit.config import APP_NAME_RE
 
 MANIFEST_FILENAME = "manifest.json"
+FRONTEND_RELEASE_MARKER = "deploykit-release.json"
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")
 REVISION_RE = re.compile(r"^[a-f0-9]{7,40}$")
 SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
@@ -260,6 +261,16 @@ def package_release(
         json.dumps(manifest.model_dump(mode="json"), indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
 
+    if (resolved_frontend / FRONTEND_RELEASE_MARKER).exists():
+        raise ArtifactError(
+            f"Frontend build must not contain '{FRONTEND_RELEASE_MARKER}': "
+            "this file is reserved for the release marker written by DeployKit."
+        )
+    marker_bytes = (json.dumps({"release_id": release_id}, sort_keys=True) + "\n").encode("utf-8")
+    marker_info = tarfile.TarInfo(name=f"frontend_dist/{FRONTEND_RELEASE_MARKER}")
+    marker_info.size = len(marker_bytes)
+    marker_info.mode = 0o644
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_output = output_path.with_suffix(f"{output_path.suffix}.tmp")
     try:
@@ -275,6 +286,7 @@ def package_release(
                     f"Backend directory contains no packageable files: {backend_dir}"
                 )
             _add_directory_tree(tf, resolved_frontend, arc_prefix="frontend_dist")
+            tf.addfile(marker_info, io.BytesIO(marker_bytes))
         tmp_output.replace(output_path)
     except Exception:
         tmp_output.unlink(missing_ok=True)

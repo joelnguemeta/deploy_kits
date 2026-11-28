@@ -115,7 +115,7 @@ def test_activate_release_playbook_only_activates_release() -> None:
     play = content[0]
     assert play["become"] is True
     role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
-    assert role_names == ["release_activate"]
+    assert role_names == ["release_activate", "release_verify"]
 
 
 def test_release_activate_switches_symlink_atomically_and_restarts_only_app_service() -> None:

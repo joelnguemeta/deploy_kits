@@ -1,0 +1,62 @@
+---
+- name: Validate release verification parameters
+  ansible.builtin.assert:
+    that:
+      - release_verify_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_verify_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+      - release_verify_domain | string | length > 0
+      - release_verify_healthcheck_path is match('^/[A-Za-z0-9/_-]+$')
+    fail_msg: "Invalid release_verify parameters (app_name, release_id, domain, or healthcheck_path)."
+
+- name: Query backend release identifier through the Nginx virtual host
+  ansible.builtin.uri:
+    url: "{{ release_verify_base_url }}{{ release_verify_healthcheck_path }}"
+    headers:
+      Host: "{{ release_verify_domain }}"
+    return_content: true
+    status_code: [200, 404, 500, 502, 503, 504]
+    timeout: 5
+  register: release_verify_backend
+  until: >-
+    release_verify_backend.status | default(0) == 200 and
+    (release_verify_backend.content | default('')) is match('^\s*\{') and
+    ((release_verify_backend.content | from_json).release_id | default('')) == release_verify_release_id
+  retries: "{{ release_verify_retries }}"
+  delay: "{{ release_verify_delay }}"
+  failed_when: false
+
+- name: Query frontend release marker through the Nginx virtual host
+  ansible.builtin.uri:
+    url: "{{ release_verify_base_url }}{{ release_verify_frontend_marker_path }}"
+    headers:
+      Host: "{{ release_verify_domain }}"
+    return_content: true
+    status_code: [200, 404, 500, 502, 503, 504]
+    timeout: 5
+  register: release_verify_frontend
+  failed_when: false
+
+- name: Compute served release identifiers
+  ansible.builtin.set_fact:
+    release_verify_backend_served: >-
+      {{ ((release_verify_backend.content | from_json).release_id | default('none'))
+         if (release_verify_backend.status | default(0) == 200 and (release_verify_backend.content | default('')) is match('^\s*\{'))
+         else 'unavailable' }}
+    release_verify_frontend_served: >-
+      {{ ((release_verify_frontend.content | from_json).release_id | default('none'))
+         if (release_verify_frontend.status | default(0) == 200 and (release_verify_frontend.content | default('')) is match('^\s*\{'))
+         else 'unavailable' }}
+
+- name: Fail delivery when the backend does not serve the expected release
+  ansible.builtin.fail:
+    msg: >-
+      Backend of '{{ release_verify_app_name }}' serves release '{{ release_verify_backend_served }}'
+      instead of expected '{{ release_verify_release_id }}' (via {{ release_verify_domain }}{{ release_verify_healthcheck_path }}).
+  when: release_verify_backend_served != release_verify_release_id
+
+- name: Fail delivery when the frontend does not serve the expected release
+  ansible.builtin.fail:
+    msg: >-
+      Frontend of '{{ release_verify_app_name }}' serves release '{{ release_verify_frontend_served }}'
+      instead of expected '{{ release_verify_release_id }}' (via {{ release_verify_domain }}{{ release_verify_frontend_marker_path }}).
+  when: release_verify_frontend_served != release_verify_release_id

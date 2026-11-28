@@ -444,3 +444,40 @@ def test_verify_rejects_duplicate_paths_and_app_mismatch(tmp_path: Path) -> None
     valid_sha = _write_synthetic_archive(valid_archive, [])
     with pytest.raises(ArtifactError, match="does not match expected"):
         verify_archive(valid_archive, valid_sha, expected_app_name="app_beta")
+
+
+def test_package_embeds_release_marker_matching_manifest_release_id(tmp_path: Path) -> None:
+    backend, frontend = _create_separate_checkouts(tmp_path)
+    result = package_release(
+        app_name="app_alpha",
+        release_id="r42",
+        backend_revision=BACKEND_REV[:7],
+        frontend_revision=FRONTEND_REV[:7],
+        backend_dir=backend,
+        frontend_dir=frontend,
+        output_path=tmp_path / "out" / "release.tar.gz",
+    )
+
+    with tarfile.open(result.archive_path, "r:gz") as tf:
+        member = tf.extractfile("frontend_dist/deploykit-release.json")
+        assert member is not None
+        marker = json.loads(member.read().decode("utf-8"))
+
+    assert marker == {"release_id": "r42"}
+    assert verify_archive(result.archive_path, result.sha256).manifest.release_id == "r42"
+
+
+def test_package_rejects_foreign_release_marker_in_frontend_build(tmp_path: Path) -> None:
+    backend, frontend = _create_separate_checkouts(tmp_path)
+    (frontend / "deploykit-release.json").write_text('{"release_id": "old"}', encoding="utf-8")
+
+    with pytest.raises(ArtifactError, match="reserved"):
+        package_release(
+            app_name="app_alpha",
+            release_id="r42",
+            backend_revision=BACKEND_REV[:7],
+            frontend_revision=FRONTEND_REV[:7],
+            backend_dir=backend,
+            frontend_dir=frontend,
+            output_path=tmp_path / "out" / "release.tar.gz",
+        )

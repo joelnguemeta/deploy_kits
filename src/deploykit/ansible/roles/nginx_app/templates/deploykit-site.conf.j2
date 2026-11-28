@@ -61,6 +61,12 @@ server {
         try_files $uri =404;
     }
 
+    location = /deploykit-release.json {
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        default_type application/json;
+        try_files /deploykit-release.json =404;
+    }
+
     location = /index.html {
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
         try_files /index.html =404;
