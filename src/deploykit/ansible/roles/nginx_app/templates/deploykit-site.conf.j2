@@ -1,0 +1,73 @@
+# Managed by DeployKit (nginx_app) for {{ nginx_app_name }}
+upstream deploykit_{{ nginx_app_name }}_web {
+    server unix:{{ nginx_app_runtime_dir }}/{{ nginx_app_name }}/web.sock fail_timeout=0;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name {{ nginx_app_domain | lower }};
+
+    client_max_body_size {{ nginx_app_client_max_body_size }};
+
+    root {{ nginx_app_apps_root }}/{{ nginx_app_name }}/current/frontend_dist;
+
+    location /static/ {
+        alias {{ nginx_app_apps_root }}/{{ nginx_app_name }}/current/staticfiles/;
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+
+    location /media/ {
+        alias {{ nginx_app_apps_root }}/{{ nginx_app_name }}/shared/media/;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location /api/ {
+        proxy_pass http://deploykit_{{ nginx_app_name }}_web;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_read_timeout {{ nginx_app_proxy_read_timeout }};
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /admin/ {
+        proxy_pass http://deploykit_{{ nginx_app_name }}_web;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_read_timeout {{ nginx_app_proxy_read_timeout }};
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location {{ nginx_app_healthcheck_path }} {
+        proxy_pass http://deploykit_{{ nginx_app_name }}_web;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+        proxy_read_timeout {{ nginx_app_proxy_read_timeout }};
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    location = /index.html {
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        try_files /index.html =404;
+    }
+
+    location / {
+        try_files $uri /index.html;
+    }
+}
+

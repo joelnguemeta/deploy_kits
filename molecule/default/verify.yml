@@ -238,13 +238,21 @@
               os.unlink(sock_path)
           class Handler(http.server.BaseHTTPRequestHandler):
               def do_GET(self):
-                  body = json.dumps({
-                      "app": os.environ.get("APP_MARKER", "unknown"),
-                      "pid": os.getpid(),
-                      "path": self.path,
-                  }).encode("utf-8")
-                  self.send_response(200)
-                  self.send_header("Content-Type", "application/json")
+                  app = os.environ.get("APP_MARKER", "unknown")
+                  if self.path == "/healthz/":
+                      status, ctype = 200, "application/json"
+                      body = json.dumps({"app": app, "pid": os.getpid(), "path": self.path}).encode("utf-8")
+                  elif self.path == "/api/ping/":
+                      status, ctype = 200, "application/json"
+                      body = json.dumps({"ok": True, "app": app}).encode("utf-8")
+                  elif self.path.startswith("/admin/"):
+                      status, ctype = 200, "text/html"
+                      body = f"<h1>Django Admin ({app})</h1>".encode("utf-8")
+                  else:
+                      status, ctype = 404, "application/json"
+                      body = json.dumps({"detail": "Not found", "source": "django", "app": app}).encode("utf-8")
+                  self.send_response(status)
+                  self.send_header("Content-Type", ctype)
                   self.send_header("Content-Length", str(len(body)))
                   self.end_headers()
                   self.wfile.write(body)
@@ -944,3 +952,130 @@
           - (mig_state_error_raw.content | b64decode | from_json).status == "failed"
           - (mig_state_error_raw.content | b64decode | from_json).schema_changed
           - beta_current_after_mig.stat.lnk_source == "/opt/apps/app_beta/releases/r1"
+
+    # --- Issue #22: Nginx virtual host, React SPA fallback, Django proxy, static & media ---
+    - name: Create frontend_dist and staticfiles directories in app_alpha active release r1
+      ansible.builtin.file:
+        path: "/opt/apps/app_alpha/releases/r1/{{ item }}"
+        state: directory
+        owner: root
+        group: app_alpha
+        mode: "0750"
+      loop:
+        - frontend_dist
+        - frontend_dist/assets
+        - staticfiles
+
+    - name: Populate React SPA, asset, Django static, and media files for app_alpha
+      ansible.builtin.copy:
+        dest: "{{ item.dest }}"
+        content: "{{ item.content }}"
+        owner: "{{ item.owner | default('root') }}"
+        group: app_alpha
+        mode: "0640"
+      loop:
+        - dest: /opt/apps/app_alpha/releases/r1/frontend_dist/index.html
+          content: "<!doctype html><div id=\"root\">app_alpha-spa</div>\n"
+        - dest: /opt/apps/app_alpha/releases/r1/frontend_dist/assets/app.js
+          content: "console.log('alpha-bundle');\n"
+        - dest: /opt/apps/app_alpha/releases/r1/staticfiles/style.css
+          content: "body { color: green; }\n"
+
+    - name: Create uploaded media file as app_alpha inside shared/media (inherits default Nginx ACL)
+      ansible.builtin.shell:
+        cmd: echo alpha-media-payload > /opt/apps/app_alpha/shared/media/sample.txt
+      become: true
+      become_user: app_alpha
+      changed_when: true
+
+    - name: Grant Nginx traverse and read ACLs on app_alpha r1 frontend_dist and staticfiles
+      ansible.posix.acl:
+        path: "{{ item.path }}"
+        entity: www-data
+        etype: user
+        permissions: "{{ item.perms }}"
+        recursive: "{{ item.recursive | default(false) }}"
+        state: present
+      loop:
+        - { path: /opt/apps/app_alpha/releases/r1, perms: "--x", recursive: false }
+        - { path: /opt/apps/app_alpha/releases/r1/frontend_dist, perms: r-X, recursive: true }
+        - { path: /opt/apps/app_alpha/releases/r1/staticfiles, perms: r-X, recursive: true }
+
+    - name: Validate Nginx configuration with nginx -t
+      ansible.builtin.command:
+        cmd: nginx -t
+      changed_when: false
+
+    - name: Probe Nginx routes for app_alpha, app_beta, and unknown host
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, urllib.error, urllib.request
+            def fetch(host, path):
+                req = urllib.request.Request("http://127.0.0.1" + path, headers={"Host": host})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return {
+                            "status": resp.status,
+                            "cache_control": resp.headers.get("Cache-Control", ""),
+                            "body": resp.read().decode("utf-8"),
+                        }
+                except urllib.error.HTTPError as err:
+                    return {
+                        "status": err.code,
+                        "cache_control": err.headers.get("Cache-Control", ""),
+                        "body": err.read().decode("utf-8", errors="replace"),
+                    }
+                except Exception as exc:
+                    return {"status": 0, "error": type(exc).__name__}
+            print(json.dumps({
+                "spa_deep": fetch("alpha.example.test", "/dashboard/projects/42"),
+                "asset_ok": fetch("alpha.example.test", "/assets/app.js"),
+                "asset_missing": fetch("alpha.example.test", "/assets/missing.js"),
+                "static_ok": fetch("alpha.example.test", "/static/style.css"),
+                "static_missing": fetch("alpha.example.test", "/static/missing.css"),
+                "media_ok": fetch("alpha.example.test", "/media/sample.txt"),
+                "api_ok": fetch("alpha.example.test", "/api/ping/"),
+                "api_unknown": fetch("alpha.example.test", "/api/does-not-exist/"),
+                "admin_ok": fetch("alpha.example.test", "/admin/"),
+                "healthz_alpha": fetch("alpha.example.test", "/healthz/"),
+                "healthz_beta": fetch("beta.example.test", "/healthz/"),
+                "unknown_host": fetch("unknown.example.test", "/"),
+            }))
+      register: nginx_probes_raw
+      changed_when: false
+
+    - name: Parse Nginx probe responses
+      ansible.builtin.set_fact:
+        nginx_probes: "{{ nginx_probes_raw.stdout | from_json }}"
+
+    - name: Assert React SPA fallback, asset/static/media serving, Django proxy, and 404 separation
+      ansible.builtin.assert:
+        that:
+          - nginx_probes.spa_deep.status == 200
+          - "'app_alpha-spa' in nginx_probes.spa_deep.body"
+          - "'no-store' in nginx_probes.spa_deep.cache_control"
+          - nginx_probes.asset_ok.status == 200
+          - "'alpha-bundle' in nginx_probes.asset_ok.body"
+          - nginx_probes.asset_missing.status == 404
+          - "'app_alpha-spa' not in nginx_probes.asset_missing.body"
+          - nginx_probes.static_ok.status == 200
+          - "'color: green;' in nginx_probes.static_ok.body"
+          - nginx_probes.static_missing.status == 404
+          - nginx_probes.media_ok.status == 200
+          - "'alpha-media-payload' in nginx_probes.media_ok.body"
+          - nginx_probes.api_ok.status == 200
+          - (nginx_probes.api_ok.body | from_json).app == "alpha"
+          - nginx_probes.api_unknown.status == 404
+          - (nginx_probes.api_unknown.body | from_json).source == "django"
+          - "'app_alpha-spa' not in nginx_probes.api_unknown.body"
+          - nginx_probes.admin_ok.status == 200
+          - "'Django Admin (alpha)' in nginx_probes.admin_ok.body"
+          - nginx_probes.healthz_alpha.status == 200
+          - (nginx_probes.healthz_alpha.body | from_json).app == "alpha"
+          - nginx_probes.healthz_beta.status == 200
+          - (nginx_probes.healthz_beta.body | from_json).app == "beta"
+          - nginx_probes.unknown_host.status == 0
+        fail_msg: "Nginx probes: {{ nginx_probes | to_json }}"

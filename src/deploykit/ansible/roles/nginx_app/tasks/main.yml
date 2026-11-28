@@ -1,0 +1,25 @@
+---
+- name: Validate Nginx application virtual host parameters
+  ansible.builtin.assert:
+    that:
+      - nginx_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - nginx_app_domain | lower is match('^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$')
+      - nginx_app_healthcheck_path is match('^/[A-Za-z0-9/_-]+$')
+      - "'..' not in nginx_app_healthcheck_path"
+    fail_msg: "Invalid nginx_app parameters (name, domain, or healthcheck_path)."
+
+- name: Render Nginx virtual host configuration for application
+  ansible.builtin.template:
+    src: deploykit-site.conf.j2
+    dest: "/etc/nginx/sites-available/deploykit-{{ nginx_app_name }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Validate nginx configuration
+
+- name: Enable Nginx virtual host configuration for application
+  ansible.builtin.file:
+    src: "/etc/nginx/sites-available/deploykit-{{ nginx_app_name }}.conf"
+    dest: "/etc/nginx/sites-enabled/deploykit-{{ nginx_app_name }}.conf"
+    state: link
+  notify: Validate nginx configuration

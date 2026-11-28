@@ -65,6 +65,7 @@ def test_required_ansible_files_include_bootstrap_and_base_templates() -> None:
     assert "roles/app_isolation/tasks/main.yml" in REQUIRED_ANSIBLE_FILES
     assert "roles/postgresql_app/tasks/main.yml" in REQUIRED_ANSIBLE_FILES
     assert "roles/gunicorn_app/templates/deploykit-web.service.j2" in REQUIRED_ANSIBLE_FILES
+    assert "roles/nginx_app/templates/deploykit-site.conf.j2" in REQUIRED_ANSIBLE_FILES
 
 
 def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
@@ -79,6 +80,19 @@ def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
     assert "app_isolation" in role_names
     assert "postgresql_app" in role_names
     assert "gunicorn_app" in role_names
+    assert "nginx_app" in role_names
+
+
+def test_nginx_app_template_configures_spa_and_django_routes() -> None:
+    template = ansible_root().joinpath("roles", "nginx_app", "templates", "deploykit-site.conf.j2")
+    text = template.read_text(encoding="utf-8")
+    assert "location /static/" in text
+    assert "location /media/" in text
+    assert "location /api/" in text
+    assert "location /admin/" in text
+    assert "location /assets/" in text
+    assert "try_files $uri /index.html;" in text
+    assert "no-store" in text
 
 
 def test_prepare_release_playbook_is_discoverable_and_uses_release_prepare() -> None:

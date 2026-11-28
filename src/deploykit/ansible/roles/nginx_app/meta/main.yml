@@ -1,0 +1,11 @@
+---
+galaxy_info:
+  author: DeployKit
+  description: Configure an isolated Nginx virtual host serving React SPA and proxying Django via Unix socket
+  license: MIT
+  min_ansible_version: "2.16"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []
