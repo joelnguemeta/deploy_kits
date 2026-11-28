@@ -1,0 +1,79 @@
+"""DeployKit command-line interface."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+import yaml
+from pydantic import ValidationError
+
+from deploykit.config import load_config
+
+app = typer.Typer(
+    name="deploykit",
+    help="Native Django and React deployment automation on Ubuntu 24.04 VPS.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+
+
+def _format_loc(loc: tuple[str | int, ...]) -> str:
+    if not loc:
+        return "<root>"
+    return ".".join(str(part) for part in loc)
+
+
+def _format_yaml_error(exc: yaml.YAMLError) -> str:
+    problem = getattr(exc, "problem", None) or "invalid YAML syntax"
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        return f"YAML syntax error at line {mark.line + 1}, column {mark.column + 1}: {problem}"
+    return f"YAML syntax error: {problem}"
+
+
+@app.callback()
+def main() -> None:
+    """DeployKit CLI entry point."""
+
+
+@app.command()
+def validate(
+    config_file: Annotated[
+        Path,
+        typer.Argument(
+            help="Path to the deploykit.yml configuration file.",
+            exists=False,
+            readable=True,
+        ),
+    ] = Path("deploykit.yml"),
+) -> None:
+    """Validate a deploykit.yml file offline without network access."""
+    try:
+        config = load_config(config_file)
+    except FileNotFoundError:
+        typer.echo(f"Configuration file not found: {config_file}", err=True)
+        raise typer.Exit(code=2) from None
+    except IsADirectoryError:
+        typer.echo(f"Configuration path is a directory, not a file: {config_file}", err=True)
+        raise typer.Exit(code=2) from None
+    except yaml.YAMLError as exc:
+        typer.echo(_format_yaml_error(exc), err=True)
+        raise typer.Exit(code=2) from None
+    except TypeError as exc:
+        typer.echo(f"Configuration error: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+    except ValidationError as exc:
+        typer.echo(f"Invalid configuration in {config_file}:", err=True)
+        for error in exc.errors(include_url=False, include_context=False, include_input=False):
+            field_path = _format_loc(error["loc"])
+            message = error["msg"]
+            typer.echo(f"  - {field_path}: {message}", err=True)
+        raise typer.Exit(code=2) from None
+
+    typer.echo(
+        f"Configuration valid: app={config.app.name} "
+        f"domain={config.app.domain} "
+        f"target={config.ssh.user}@{config.ssh.host}:{config.ssh.port}"
+    )

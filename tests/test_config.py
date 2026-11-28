@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from deploykit.config import DeployKitConfig, load_config
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE_CONFIG_PATH = REPO_ROOT / "examples" / "deploykit.example.yml"
+EXAMPLE_CONFIG_PATH = REPO_ROOT / "examples" / "deploykit.yml"
 
 
 def _load_example_raw() -> dict:

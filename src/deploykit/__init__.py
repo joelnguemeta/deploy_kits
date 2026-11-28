@@ -19,4 +19,3 @@ __all__ = [
     "SshConfig",
     "load_config",
 ]
-
