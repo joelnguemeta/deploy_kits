@@ -131,6 +131,7 @@ jobs:
             "true"
 
       - name: Deploy verified release archive under application lock
+        id: deploy_step
         env:
           ARCHIVE_FILENAME: ${{ needs.build.outputs.archive_filename }}
           EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
@@ -147,6 +148,7 @@ jobs:
           if [ "$ALLOW_MIGRATIONS" = "true" ]; then
             MIG_FLAG="--allow-migrations"
           fi
+          set +e
           uv run --no-sync python scripts/run_cd_deploy.py \
             --config "$CONFIG_PATH" \
             --archive "downloaded-release/${ARCHIVE_FILENAME}" \
@@ -160,6 +162,35 @@ jobs:
             --ssh-key "$DEPLOYKIT_SSH_KEY_PATH" \
             --known-hosts "$DEPLOYKIT_KNOWN_HOSTS_PATH" \
             $MIG_FLAG
+          DEPLOY_RC=$?
+          set -e
+          echo "deploy_rc=${DEPLOY_RC}" >> "$GITHUB_OUTPUT"
+
+      - name: Collect post-deploy status and publish verified summary
+        if: always() && steps.deploy_step.outputs.deploy_rc != ''
+        env:
+          APP_NAME: ${{ needs.build.outputs.app_name }}
+          APP_DOMAIN: ${{ inputs.app_domain }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          RELEASE_ID: ${{ needs.build.outputs.release_id }}
+          BACKEND_REV: ${{ needs.build.outputs.backend_revision }}
+          FRONTEND_REV: ${{ needs.build.outputs.frontend_revision }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+          DEPLOY_RC: ${{ steps.deploy_step.outputs.deploy_rc }}
+        run: |
+          uv run --no-sync deploykit status \
+            --config "$CONFIG_PATH" \
+            --include-logs \
+            --json > deploy-status.json
+          uv run --no-sync python scripts/publish_cd_summary.py \
+            --app "$APP_NAME" \
+            --domain "$APP_DOMAIN" \
+            --expected-release "$RELEASE_ID" \
+            --backend-rev "$BACKEND_REV" \
+            --frontend-rev "$FRONTEND_REV" \
+            --sha256 "$EXPECTED_SHA256" \
+            --deploy-exit-code "$DEPLOY_RC" \
+            --status-json deploy-status.json
 
       - name: Clean up temporary SSH private key
         if: always()

@@ -24,6 +24,7 @@ def _load_script(name: str) -> Any:
 
 setup_ssh_identity = _load_script("setup_ssh_identity")
 run_cd_deploy = _load_script("run_cd_deploy")
+publish_cd_summary = _load_script("publish_cd_summary")
 
 
 def test_cd_workflow_restricts_triggers_environment_and_trusted_refs() -> None:
@@ -200,3 +201,108 @@ def test_run_cd_deploy_rejects_tampered_archive_and_passes_verified_bytes(tmp_pa
             runner=fake_runner,
         )
     assert len(recorded) == 1
+
+
+def test_publish_cd_summary_turns_red_on_stale_http_200_and_redacts_secrets(
+    tmp_path: Path,
+) -> None:
+    from deploykit.diagnostics import HttpObservedVersion, MigrationSummary, ReleaseStatusReport
+
+    # 1. Matching backend & frontend releases -> exit 0, clear summary.
+    ok_report = ReleaseStatusReport(
+        app_name="app_alpha",
+        domain="alpha.example.com",
+        operation="deploy",
+        status="succeeded",
+        last_confirmed_step="verify_http",
+        current_release="r42",
+        migrations=MigrationSummary(status="none", schema_changed=False),
+        http_observed=HttpObservedVersion(
+            backend_release="r42",
+            backend_status="ok",
+            frontend_release="r42",
+            frontend_status="ok",
+        ),
+    )
+    ok_md, ok_rc = publish_cd_summary.render_cd_summary(
+        app_name="app_alpha",
+        app_domain="alpha.example.com",
+        expected_release_id="r42",
+        backend_revision="1111111",
+        frontend_revision="2222222",
+        sha256="a" * 64,
+        deploy_exit_code=0,
+        status_report=ok_report,
+    )
+    assert ok_rc == 0
+    assert "SUCCEEDED" in ok_md
+    assert "`r42`" in ok_md
+    assert "`1111111`" in ok_md
+    assert "`2222222`" in ok_md
+
+    # 2. HTTP 200 served by an OLD version (r41) must fail and distinguish expected vs observed.
+    stale_report = ok_report.model_copy(
+        update={
+            "http_observed": HttpObservedVersion(
+                backend_release="r41",
+                backend_status="ok",
+                frontend_release="r42",
+                frontend_status="ok",
+            )
+        }
+    )
+    stale_md, stale_rc = publish_cd_summary.render_cd_summary(
+        app_name="app_alpha",
+        app_domain="alpha.example.com",
+        expected_release_id="r42",
+        backend_revision="1111111",
+        frontend_revision="2222222",
+        sha256="a" * 64,
+        deploy_exit_code=0,
+        status_report=stale_report,
+    )
+    assert stale_rc == 1
+    assert "FAILED" in stale_md
+    assert "Expected release | `r42`" in stale_md
+    assert "Observed HTTP backend | `r41`" in stale_md
+    assert "Backend serves `r41` instead of expected `r42`" in stale_md
+
+    # 3. Deploy failure preserves exit code and redacts any fixture secret from logs.
+    sample_val = "alpha-fixture-val"
+    fail_report = ReleaseStatusReport(
+        app_name="app_alpha",
+        domain="alpha.example.com",
+        operation="deploy",
+        status="failed",
+        last_confirmed_step="lock_acquired",
+        failed_step="activate_release",
+        current_release="r41",
+        migrations=MigrationSummary(status="blocked", schema_changed=False),
+        http_observed=HttpObservedVersion(
+            backend_status="unavailable",
+            frontend_status="unavailable",
+        ),
+    )
+    fail_md, fail_rc = publish_cd_summary.render_cd_summary(
+        app_name="app_alpha",
+        app_domain="alpha.example.com",
+        expected_release_id="r42",
+        backend_revision="1111111",
+        frontend_revision="2222222",
+        sha256="a" * 64,
+        deploy_exit_code=73,
+        status_report=fail_report,
+        filtered_logs=f"ERROR DJANGO_SECRET_KEY={sample_val}\nCRITICAL Worker boot failed",
+        known_secrets={sample_val},
+        secret_keys=("DJANGO_SECRET_KEY",),
+    )
+    assert fail_rc == 73
+    assert "`activate_release`" in fail_md
+    assert "Worker boot failed" in fail_md
+    assert sample_val not in fail_md
+    assert "[REDACTED]" in fail_md
+
+    # Verify workflow wires publish_cd_summary.py.
+    workflow_text = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "publish_cd_summary.py" in workflow_text
+    assert "deploykit status" in workflow_text
