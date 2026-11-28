@@ -1,5 +1,5 @@
 ---
-- name: Prepare immutable Django + React release, virtualenv, and staticfiles without modifying current
+- name: Prepare immutable Django + React release, virtualenv, staticfiles, and migrations without modifying current
   hosts: all
   become: true
   gather_facts: true
@@ -32,3 +32,10 @@
         release_static_app_name: "{{ app_name }}"
         release_static_release_id: "{{ release_id }}"
         release_static_settings_module: "{{ app_settings_module | default('') }}"
+
+    - role: release_migrate
+      vars:
+        release_migrate_app_name: "{{ app_name }}"
+        release_migrate_release_id: "{{ release_id }}"
+        release_migrate_allow_migrations: "{{ allow_migrations | default(false) | bool }}"
+        release_migrate_settings_module: "{{ app_settings_module | default('') }}"
