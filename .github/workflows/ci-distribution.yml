@@ -1,0 +1,39 @@
+name: CI · Distribution
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-distribution-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: Build & verify installed wheel
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Sync locked environment
+        run: uv sync --locked
+
+      - name: Build wheel distribution
+        run: uv build --wheel --out-dir dist
+
+      - name: Verify installed wheel outside checkout (positive and missing-bootstrap checks)
+        run: |
+          WHEEL_PATH="$(find dist -maxdepth 1 -name '*.whl' | head -n 1)"
+          test -n "$WHEEL_PATH"
+          uv run --no-sync python scripts/verify_wheel.py --check-missing-bootstrap "$WHEEL_PATH" examples/deploykit.yml
