@@ -3,10 +3,25 @@ name: CD · Deploy Recette
 on:
   workflow_dispatch:
     inputs:
+      target_name:
+        description: "Target environment / VPS label (used for concurrency grouping)"
+        required: true
+        default: "recette"
+        type: string
       app_name:
         description: "Target application name (matches deploykit.yml app.name)"
         required: true
         default: "app_alpha"
+        type: string
+      app_domain:
+        description: "Target application domain (e.g. alpha.recette.example.com)"
+        required: true
+        default: "alpha.example.com"
+        type: string
+      config_path:
+        description: "Path to deploykit.yml in the repository"
+        required: false
+        default: "examples/deploykit.yml"
         type: string
       release_id:
         description: "Optional explicit release identifier"
@@ -23,14 +38,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: cd-recette-${{ inputs.app_name }}
+  group: cd-${{ inputs.target_name }}-${{ inputs.app_name }}
   cancel-in-progress: false
 
 jobs:
+  build:
+    name: Build & verify release archive
+    uses: ./.github/workflows/ci-release.yml
+    with:
+      app_name: ${{ inputs.app_name }}
+      release_id: ${{ inputs.release_id }}
+
   deploy:
-    name: Deploy ${{ inputs.app_name }} to recette
+    name: Deploy ${{ inputs.app_name }} to ${{ inputs.target_name }}
+    needs: [build]
     runs-on: ubuntu-24.04
     environment: recette
+    concurrency:
+      group: cd-${{ inputs.target_name }}-${{ inputs.app_name }}
+      cancel-in-progress: false
     if: >-
       github.event_name == 'workflow_dispatch' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
@@ -38,13 +64,39 @@ jobs:
       - name: Checkout trusted ref
         uses: actions/checkout@v4
 
+      - name: Download verified release artifact from the same run
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: downloaded-release
+
       - name: Set up uv
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
 
-      - name: Install DeployKit (locked)
-        run: uv sync --locked --group ansible
+      - name: Install DeployKit & Ansible collections (locked)
+        run: |
+          uv sync --locked --group ansible
+          uv run --no-sync ansible-galaxy collection install -r src/deploykit/ansible/requirements.yml
+
+      - name: Verify downloaded archive digest and manifest before CLI invocation
+        env:
+          ARCHIVE_FILENAME: ${{ needs.build.outputs.archive_filename }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+          APP_NAME: ${{ needs.build.outputs.app_name }}
+          RELEASE_ID: ${{ needs.build.outputs.release_id }}
+          BACKEND_REV: ${{ needs.build.outputs.backend_revision }}
+          FRONTEND_REV: ${{ needs.build.outputs.frontend_revision }}
+        run: |
+          (cd downloaded-release && sha256sum -c "${ARCHIVE_FILENAME}.sha256")
+          uv run --no-sync python scripts/verify_release_artifact.py \
+            --archive "downloaded-release/${ARCHIVE_FILENAME}" \
+            --sha256 "$EXPECTED_SHA256" \
+            --app "$APP_NAME" \
+            --release-id "$RELEASE_ID" \
+            --backend-rev "$BACKEND_REV" \
+            --frontend-rev "$FRONTEND_REV"
 
       - name: Configure isolated SSH identity and strict known_hosts
         env:
@@ -77,6 +129,37 @@ jobs:
             -p "$DEPLOY_SSH_PORT" \
             "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
             "true"
+
+      - name: Deploy verified release archive under application lock
+        env:
+          ARCHIVE_FILENAME: ${{ needs.build.outputs.archive_filename }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+          APP_NAME: ${{ needs.build.outputs.app_name }}
+          APP_DOMAIN: ${{ inputs.app_domain }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+          RELEASE_ID: ${{ needs.build.outputs.release_id }}
+          ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+        run: |
+          MIG_FLAG=""
+          if [ "$ALLOW_MIGRATIONS" = "true" ]; then
+            MIG_FLAG="--allow-migrations"
+          fi
+          uv run --no-sync python scripts/run_cd_deploy.py \
+            --config "$CONFIG_PATH" \
+            --archive "downloaded-release/${ARCHIVE_FILENAME}" \
+            --sha256 "$EXPECTED_SHA256" \
+            --app "$APP_NAME" \
+            --domain "$APP_DOMAIN" \
+            --release-id "$RELEASE_ID" \
+            --host "$DEPLOY_SSH_HOST" \
+            --port "$DEPLOY_SSH_PORT" \
+            --user "$DEPLOY_SSH_USER" \
+            --ssh-key "$DEPLOYKIT_SSH_KEY_PATH" \
+            --known-hosts "$DEPLOYKIT_KNOWN_HOSTS_PATH" \
+            $MIG_FLAG
 
       - name: Clean up temporary SSH private key
         if: always()

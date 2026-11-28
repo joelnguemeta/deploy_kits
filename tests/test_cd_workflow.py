@@ -14,17 +14,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "cd-deploy.yml"
 
 
-def _load_setup_ssh_module() -> Any:
-    spec = importlib.util.spec_from_file_location(
-        "setup_ssh_identity", REPO_ROOT / "scripts" / "setup_ssh_identity.py"
-    )
+def _load_script(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "scripts" / f"{name}.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-setup_ssh_identity = _load_setup_ssh_module()
+setup_ssh_identity = _load_script("setup_ssh_identity")
+run_cd_deploy = _load_script("run_cd_deploy")
 
 
 def test_cd_workflow_restricts_triggers_environment_and_trusted_refs() -> None:
@@ -108,3 +107,96 @@ def test_write_ssh_files_sets_strict_permissions_and_host_checking(tmp_path: Pat
     )
     assert "StrictHostKeyChecking=yes" in ansible_args
     assert f"UserKnownHostsFile={kh_path}" in ansible_args
+
+
+def test_cd_workflow_chains_build_artifact_verification_and_concurrency() -> None:
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    build_job = workflow["jobs"]["build"]
+    deploy_job = workflow["jobs"]["deploy"]
+
+    assert build_job["uses"] == "./.github/workflows/ci-release.yml"
+    assert deploy_job["needs"] == ["build"]
+    assert deploy_job["concurrency"]["cancel-in-progress"] is False
+    assert "target_name" in deploy_job["concurrency"]["group"]
+    assert "app_name" in deploy_job["concurrency"]["group"]
+
+    steps = deploy_job["steps"]
+    download_idx = next(
+        i
+        for i, s in enumerate(steps)
+        if str(s.get("uses", "")).startswith("actions/download-artifact")
+    )
+    verify_idx = next(
+        i for i, s in enumerate(steps) if "verify_release_artifact.py" in str(s.get("run", ""))
+    )
+    deploy_idx = next(i for i, s in enumerate(steps) if "run_cd_deploy.py" in str(s.get("run", "")))
+    assert download_idx < verify_idx < deploy_idx
+
+
+def test_run_cd_deploy_rejects_tampered_archive_and_passes_verified_bytes(tmp_path: Path) -> None:
+    from deploykit.artifact import ArtifactError, package_release
+
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "manage.py").write_text("print('ok')\n", encoding="utf-8")
+    frontend = tmp_path / "dist"
+    frontend.mkdir()
+    (frontend / "index.html").write_text("<html>ok</html>\n", encoding="utf-8")
+
+    pkg = package_release(
+        app_name="app_alpha",
+        release_id="r42",
+        backend_revision="1111111",
+        frontend_revision="2222222",
+        backend_dir=backend,
+        frontend_dir=frontend,
+        output_path=tmp_path / "app_alpha-r42.tar.gz",
+    )
+
+    recorded: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_runner(cmd: list[str], env: dict[str, str]) -> int:
+        recorded.append((cmd, env))
+        return 0
+
+    rc = run_cd_deploy.deploy_verified_archive(
+        config_path=REPO_ROOT / "examples" / "deploykit.yml",
+        archive_path=pkg.archive_path,
+        expected_sha256=pkg.sha256,
+        app_name="app_alpha",
+        app_domain="alpha.example.com",
+        release_id="r42",
+        ssh_host="203.0.113.10",
+        ssh_port=22,
+        ssh_user="deploy",
+        ssh_key_path=tmp_path / "id",
+        known_hosts_path=tmp_path / "known_hosts",
+        runner=fake_runner,
+    )
+    assert rc == 0
+    assert len(recorded) == 1
+    cmd, env = recorded[0]
+    assert "lock" in cmd
+    assert pkg.sha256 in cmd[-1]
+    assert str(pkg.archive_path.resolve()) in cmd[-1]
+    assert "StrictHostKeyChecking=yes" in env["ANSIBLE_SSH_ARGS"]
+
+    # Tamper with the archive bytes: deployment must be refused BEFORE invoking runner.
+    tampered = tmp_path / "tampered.tar.gz"
+    tampered.write_bytes(pkg.archive_path.read_bytes() + b"tampered")
+    with pytest.raises(ArtifactError, match="SHA-256"):
+        run_cd_deploy.deploy_verified_archive(
+            config_path=REPO_ROOT / "examples" / "deploykit.yml",
+            archive_path=tampered,
+            expected_sha256=pkg.sha256,
+            app_name="app_alpha",
+            app_domain="alpha.example.com",
+            release_id="r42",
+            ssh_host="203.0.113.10",
+            ssh_port=22,
+            ssh_user="deploy",
+            ssh_key_path=tmp_path / "id",
+            known_hosts_path=tmp_path / "known_hosts",
+            runner=fake_runner,
+        )
+    assert len(recorded) == 1
