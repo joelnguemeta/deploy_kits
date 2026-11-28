@@ -2,7 +2,7 @@
 - name: Validate nginx configuration
   ansible.builtin.command:
     cmd: nginx -t
-  changed_when: false
+  changed_when: true  # a handler must report changed to notify the reload
   notify: Reload nginx service
 
 - name: Reload nginx service
