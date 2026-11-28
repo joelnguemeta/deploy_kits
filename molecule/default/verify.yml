@@ -484,3 +484,119 @@
           - beta_tamper_sha.rc != 0
           - issue18_conflict_rejected | default(false) | bool
           - (beta_r2_final_sha.content | b64decode | trim) == issue18_archives.r2_sha
+
+    # --- Issue #19: Independent final-path virtualenvs per release ---
+    - name: Build two release archives with distinct Gunicorn versions (22.0.0 vs 23.0.0) on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue19")
+            out.mkdir(parents=True, exist_ok=True)
+            def make_release(release_id, gunicorn_version):
+                p = out / f"beta-{release_id}.tar.gz"
+                manifest = json.dumps({
+                    "schema_version": 1,
+                    "app_name": "app_beta",
+                    "release_id": release_id,
+                    "backend_revision": "aaaaaaa",
+                    "frontend_revision": "bbbbbbb",
+                    "packaged_at": "2026-11-28T12:00:00Z",
+                }).encode("utf-8")
+                req = f"gunicorn=={gunicorn_version}\n".encode("utf-8")
+                with tarfile.open(p, "w:gz") as tf:
+                    for arc, data in [
+                        ("manifest.json", manifest),
+                        ("backend/requirements.txt", req),
+                        ("backend/manage.py", b"print('ok')\n"),
+                        ("frontend_dist/index.html", f"<html>{release_id}</html>".encode("utf-8")),
+                    ]:
+                        info = tarfile.TarInfo(name=arc)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                return {"path": str(p), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
+            print(json.dumps({
+                "v1": make_release("v1", "22.0.0"),
+                "v2": make_release("v2", "23.0.0"),
+            }))
+      register: issue19_archives_raw
+      changed_when: false
+
+    - name: Parse issue #19 archive metadata
+      ansible.builtin.set_fact:
+        issue19_archives: "{{ issue19_archives_raw.stdout | from_json }}"
+
+    - name: Prepare release v1 and build its final virtualenv (gunicorn 22.0.0)
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: v1
+        release_prepare_archive_src: "{{ issue19_archives.v1.path }}"
+        release_prepare_archive_sha256: "{{ issue19_archives.v1.sha }}"
+        release_venv_app_name: app_beta
+        release_venv_release_id: v1
+      loop:
+        - release_prepare
+        - release_venv
+
+    - name: Prepare release v2 and build its final virtualenv (gunicorn 23.0.0)
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: v2
+        release_prepare_archive_src: "{{ issue19_archives.v2.path }}"
+        release_prepare_archive_sha256: "{{ issue19_archives.v2.sha }}"
+        release_venv_app_name: app_beta
+        release_venv_release_id: v2
+      loop:
+        - release_prepare
+        - release_venv
+
+    - name: Execute Python interpreter and Gunicorn binary for release v1 as app_beta
+      ansible.builtin.command:
+        cmd: >-
+          su -s /bin/sh app_beta -c
+          "/opt/apps/app_beta/releases/v1/.venv/bin/python -c 'import sys, gunicorn; print(sys.prefix, gunicorn.__version__)'
+          && /opt/apps/app_beta/releases/v1/.venv/bin/gunicorn --version"
+      register: beta_v1_exec
+      changed_when: false
+
+    - name: Execute Python interpreter and Gunicorn binary for release v2 as app_beta
+      ansible.builtin.command:
+        cmd: >-
+          su -s /bin/sh app_beta -c
+          "/opt/apps/app_beta/releases/v2/.venv/bin/python -c 'import sys, gunicorn; print(sys.prefix, gunicorn.__version__)'
+          && /opt/apps/app_beta/releases/v2/.venv/bin/gunicorn --version"
+      register: beta_v2_exec
+      changed_when: false
+
+    - name: Verify app_beta cannot modify its final virtualenv
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_beta -c "touch /opt/apps/app_beta/releases/v1/.venv/tamper"
+      register: beta_venv_tamper
+      failed_when: false
+      changed_when: false
+
+    - name: Verify www-data cannot execute release virtualenv Python
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "/opt/apps/app_beta/releases/v1/.venv/bin/python --version"
+      register: www_venv_exec
+      failed_when: false
+      changed_when: false
+
+    - name: Assert independent final-path virtualenvs and Gunicorn versions for v1 and v2
+      ansible.builtin.assert:
+        that:
+          - "'/opt/apps/app_beta/releases/v1/.venv 22.0.0' in beta_v1_exec.stdout"
+          - "'22.0.0' in beta_v1_exec.stdout"
+          - "'/opt/apps/app_beta/releases/v2/.venv 23.0.0' in beta_v2_exec.stdout"
+          - "'23.0.0' in beta_v2_exec.stdout"
+          - beta_venv_tamper.rc != 0
+          - www_venv_exec.rc != 0
