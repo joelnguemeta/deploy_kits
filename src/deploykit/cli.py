@@ -40,6 +40,12 @@ from deploykit.operation_state import (
     detect_ssh_interruption,
     format_recovery_checks,
 )
+from deploykit.rollback import (
+    ROLLBACK_UNSAFE_SCHEMA_EXIT_CODE,
+    RollbackError,
+    RollbackUnsafeSchemaError,
+    execute_local_rollback,
+)
 
 app = typer.Typer(
     name="deploykit",
@@ -561,3 +567,122 @@ def logs(
             log_excerpt=excerpt,
         )
     )
+
+
+@app.command()
+def rollback(
+    config_file: Annotated[
+        Path,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to the deploykit.yml configuration file.",
+        ),
+    ] = Path("deploykit.yml"),
+    to_release: Annotated[
+        str | None,
+        typer.Option(
+            "--to-release",
+            help="Target release ID to restore (defaults to previous_release in activation.json).",
+        ),
+    ] = None,
+    state_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--state-dir",
+            help="Directory storing confirmed steps and interrupted-operation state.",
+        ),
+    ] = None,
+    local_apps_root: Annotated[
+        Path,
+        typer.Option(
+            "--local-apps-root",
+            help="Applications root directory (default: /opt/apps).",
+        ),
+    ] = Path("/opt/apps"),
+    local_lock_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-lock-dir",
+            help="Acquire lock on a local directory instead of over SSH.",
+        ),
+    ] = None,
+    http_base_url: Annotated[
+        str,
+        typer.Option(
+            "--http-base-url",
+            help="Base URL used to verify restored backend and frontend versions over HTTP.",
+        ),
+    ] = "http://127.0.0.1",
+    acknowledge_uncertain: Annotated[
+        bool,
+        typer.Option(
+            "--acknowledge-uncertain",
+            help="Acknowledge that remote VPS state was verified after an SSH interruption.",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit rollback result as JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Restore a schema-compatible previous release under lock and verify HTTP health."""
+    try:
+        config = load_config(config_file)
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        yaml.YAMLError,
+        TypeError,
+        ValidationError,
+    ) as exc:
+        typer.echo(f"Invalid configuration: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    resolved_state_dir = state_dir or (config_file.resolve().parent / ".deploykit-state")
+    lock_target: LockTarget = (
+        LocalLockTarget(lock_dir=local_lock_dir)
+        if local_lock_dir is not None
+        else SshLockTarget(ssh=config.ssh)
+    )
+
+    try:
+        result = execute_local_rollback(
+            app_name=config.app.name,
+            domain=config.app.domain,
+            state_dir=resolved_state_dir,
+            lock_target=lock_target,
+            apps_root=local_apps_root,
+            target_release=to_release,
+            healthcheck_path=config.backend.healthcheck_path,
+            http_base_url=http_base_url,
+            acknowledge_uncertain=acknowledge_uncertain,
+        )
+    except UncertainOperationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=UNCERTAIN_STATE_EXIT_CODE) from None
+    except LockContentionError as exc:
+        typer.echo(f"Lock contention: {exc}", err=True)
+        raise typer.Exit(code=LOCK_CONTENTION_EXIT_CODE) from None
+    except LockError as exc:
+        typer.echo(f"Lock error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    except RollbackUnsafeSchemaError as exc:
+        typer.echo(f"Rollback refused (unsafe or unknown schema): {exc}", err=True)
+        raise typer.Exit(code=ROLLBACK_UNSAFE_SCHEMA_EXIT_CODE) from None
+    except RollbackError as exc:
+        typer.echo(f"Rollback failed: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if as_json:
+        typer.echo(json.dumps(result.model_dump(mode="json"), indent=2, sort_keys=True))
+    else:
+        typer.echo(
+            f"Rollback succeeded for '{result.app_name}': "
+            f"{result.previous_release} -> {result.restored_release} "
+            f"(HTTP backend={result.http_backend_release}, "
+            f"frontend={result.http_frontend_release})"
+        )
