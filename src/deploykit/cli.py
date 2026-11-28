@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -82,6 +83,34 @@ def validate(
 
 @app.command()
 def package(
+    app_name: Annotated[
+        str,
+        typer.Option(
+            "--app",
+            help="Target application name matching deploykit.yml app.name.",
+        ),
+    ],
+    release_id: Annotated[
+        str,
+        typer.Option(
+            "--release-id",
+            help="Unique identifier for this release (e.g. 20261128-abc1234).",
+        ),
+    ],
+    backend_rev: Annotated[
+        str,
+        typer.Option(
+            "--backend-rev",
+            help="Git commit hash (7-40 hex chars) of the Django backend source.",
+        ),
+    ],
+    frontend_rev: Annotated[
+        str,
+        typer.Option(
+            "--frontend-rev",
+            help="Git commit hash (7-40 hex chars) of the React frontend source.",
+        ),
+    ],
     backend_dir: Annotated[
         Path,
         typer.Option(
@@ -104,10 +133,21 @@ def package(
             help="Destination path for the generated .tar.gz release archive.",
         ),
     ],
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit packaging output (archive path, SHA-256, manifest) as JSON.",
+        ),
+    ] = False,
 ) -> None:
-    """Assemble backend/ and frontend_dist/ into a release archive."""
+    """Assemble backend/, frontend_dist/, and manifest.json into a release archive."""
     try:
-        archive_path = package_release(
+        result = package_release(
+            app_name=app_name,
+            release_id=release_id,
+            backend_revision=backend_rev,
+            frontend_revision=frontend_rev,
             backend_dir=backend_dir,
             frontend_dir=frontend_dir,
             output_path=output,
@@ -116,4 +156,17 @@ def package(
         typer.echo(f"Packaging error: {exc}", err=True)
         raise typer.Exit(code=2) from None
 
-    typer.echo(f"Archive created: {archive_path}")
+    if as_json:
+        payload = {
+            "archive_path": str(result.archive_path),
+            "sha256": result.sha256,
+            "manifest": result.manifest.model_dump(mode="json"),
+        }
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        typer.echo(f"Archive: {result.archive_path}")
+        typer.echo(f"App: {result.manifest.app_name}")
+        typer.echo(f"Release: {result.manifest.release_id}")
+        typer.echo(f"Backend revision: {result.manifest.backend_revision}")
+        typer.echo(f"Frontend revision: {result.manifest.frontend_revision}")
+        typer.echo(f"SHA-256: {result.sha256}")
