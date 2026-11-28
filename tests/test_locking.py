@@ -21,6 +21,9 @@ from deploykit.locking import (
     acquire_app_lock,
     app_lock_path,
     build_ssh_lock_command,
+    lock_specs_for_app_operation,
+    lock_specs_for_vps_operation,
+    vps_lock_path,
 )
 
 
@@ -259,3 +262,242 @@ def test_lock_is_automatically_released_when_holder_process_is_killed(tmp_path: 
         # Kernel immediately releases flock on process death: new acquisition succeeds.
         with acquire_app_lock(app_name="app_alpha", target=target, operation="rollback") as fresh:
             assert fresh.alive
+
+
+def test_canonical_lock_order_acquires_vps_before_app() -> None:
+    app_specs = lock_specs_for_app_operation("app_alpha", lock_dir="/run/deploykit/locks")
+    vps_specs = lock_specs_for_vps_operation(lock_dir="/run/deploykit/locks")
+
+    assert app_specs == [
+        LockSpec(path=vps_lock_path(lock_dir="/run/deploykit/locks"), mode="shared"),
+        LockSpec(
+            path=app_lock_path("app_alpha", lock_dir="/run/deploykit/locks"), mode="exclusive"
+        ),
+    ]
+    assert vps_specs == [
+        LockSpec(path=vps_lock_path(lock_dir="/run/deploykit/locks"), mode="exclusive"),
+    ]
+
+
+def test_exclusive_provisioning_blocked_during_deploy_and_waits_cleanly(tmp_path: Path) -> None:
+    lock_dir = tmp_path / "locks"
+    cfg_alpha = _write_config(tmp_path, "app_alpha")
+
+    deploy_ready = tmp_path / "deploy_ready.marker"
+    deploy_gate = tmp_path / "deploy_release.gate"
+    prov_fail_mut = tmp_path / "prov_fail.marker"
+    prov_wait_mut = tmp_path / "prov_wait.marker"
+
+    deploy_script = (
+        "import pathlib, time\n"
+        f"pathlib.Path({str(deploy_ready)!r}).write_text('ready\\n')\n"
+        f"gate = pathlib.Path({str(deploy_gate)!r})\n"
+        "deadline = time.monotonic() + 15.0\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "assert gate.exists()\n"
+    )
+    deploy_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "deploykit",
+            "lock",
+            "--config",
+            str(cfg_alpha),
+            "--operation",
+            "deploy",
+            "--scope",
+            "app",
+            "--local-lock-dir",
+            str(lock_dir),
+            "--",
+            sys.executable,
+            "-c",
+            deploy_script,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        _wait_for_file(deploy_ready, proc=deploy_proc)
+
+        # Exclusive provisioning with fail-fast (wait_timeout=0) must fail cleanly before mutation.
+        prov_fail = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "deploykit",
+                "lock",
+                "--config",
+                str(cfg_alpha),
+                "--operation",
+                "provision",
+                "--scope",
+                "vps",
+                "--local-lock-dir",
+                str(lock_dir),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(prov_fail_mut)!r}).write_text('nope\\n')",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert prov_fail.returncode == LOCK_CONTENTION_EXIT_CODE
+        assert "vps.lock" in prov_fail.stderr
+        assert not prov_fail_mut.exists()
+
+        # Exclusive provisioning with wait_timeout waits until deploy releases vps.lock.
+        prov_wait = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "deploykit",
+                "lock",
+                "--config",
+                str(cfg_alpha),
+                "--operation",
+                "provision",
+                "--scope",
+                "vps",
+                "--wait-timeout",
+                "10",
+                "--local-lock-dir",
+                str(lock_dir),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(prov_wait_mut)!r}).write_text('ok\\n')",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Release deploy so waiting provisioning can proceed.
+        deploy_gate.write_text("go\n", encoding="utf-8")
+        deploy_proc.communicate(timeout=10)
+        assert deploy_proc.returncode == 0
+
+        out_w, err_w = prov_wait.communicate(timeout=10)
+        assert prov_wait.returncode == 0, f"prov_wait failed: {out_w} {err_w}"
+        assert prov_wait_mut.exists()
+    finally:
+        if deploy_proc.poll() is None:
+            deploy_proc.kill()
+            deploy_proc.wait(timeout=5)
+
+
+def test_app_deploy_blocked_during_exclusive_provisioning_then_succeeds(tmp_path: Path) -> None:
+    lock_dir = tmp_path / "locks"
+    cfg_alpha = _write_config(tmp_path, "app_alpha")
+
+    prov_ready = tmp_path / "prov_ready.marker"
+    prov_gate = tmp_path / "prov_release.gate"
+    deploy_blocked_mut = tmp_path / "deploy_blocked.marker"
+    deploy_after_mut = tmp_path / "deploy_after.marker"
+
+    prov_script = (
+        "import pathlib, time\n"
+        f"pathlib.Path({str(prov_ready)!r}).write_text('ready\\n')\n"
+        f"gate = pathlib.Path({str(prov_gate)!r})\n"
+        "deadline = time.monotonic() + 15.0\n"
+        "while not gate.exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.02)\n"
+        "assert gate.exists()\n"
+    )
+    prov_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "deploykit",
+            "lock",
+            "--config",
+            str(cfg_alpha),
+            "--operation",
+            "provision",
+            "--scope",
+            "vps",
+            "--local-lock-dir",
+            str(lock_dir),
+            "--",
+            sys.executable,
+            "-c",
+            prov_script,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    try:
+        _wait_for_file(prov_ready, proc=prov_proc)
+
+        # App deploy arrives while exclusive provisioning holds vps.lock: refused cleanly.
+        deploy_fail = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "deploykit",
+                "lock",
+                "--config",
+                str(cfg_alpha),
+                "--operation",
+                "deploy",
+                "--scope",
+                "app",
+                "--local-lock-dir",
+                str(lock_dir),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(deploy_blocked_mut)!r}).write_text('nope\\n')",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert deploy_fail.returncode == LOCK_CONTENTION_EXIT_CODE
+        assert "operation=provision" in deploy_fail.stderr
+        assert not deploy_blocked_mut.exists()
+
+        # Release exclusive provisioning.
+        prov_gate.write_text("go\n", encoding="utf-8")
+        prov_proc.communicate(timeout=10)
+        assert prov_proc.returncode == 0
+    finally:
+        if prov_proc.poll() is None:
+            prov_proc.kill()
+            prov_proc.wait(timeout=5)
+
+    # After provisioning finishes, app deploy succeeds.
+    deploy_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "deploykit",
+            "lock",
+            "--config",
+            str(cfg_alpha),
+            "--operation",
+            "deploy",
+            "--scope",
+            "app",
+            "--local-lock-dir",
+            str(lock_dir),
+            "--",
+            sys.executable,
+            "-c",
+            f"import pathlib; pathlib.Path({str(deploy_after_mut)!r}).write_text('ok\\n')",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert deploy_ok.returncode == 0
+    assert deploy_after_mut.exists()

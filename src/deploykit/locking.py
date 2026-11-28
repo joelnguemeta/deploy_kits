@@ -1,4 +1,9 @@
-"""Kernel-enforced application locking over SSH or local transport (issue #25)."""
+"""Kernel-enforced VPS and application locking over SSH or local transport (issues #25, #26).
+
+Canonical lock acquisition order (deadlock-free):
+1. ``<lock_dir>/vps.lock`` (shared for app deploy/rollback, exclusive for VPS provisioning)
+2. ``<lock_dir>/app-<app_name>.lock`` (exclusive for app deploy/rollback)
+"""
 
 from __future__ import annotations
 
@@ -125,12 +130,35 @@ finally:
 """
 
 
+def vps_lock_path(*, lock_dir: str | Path = DEFAULT_LOCK_DIR) -> str:
+    """Return the canonical POSIX lock file path for VPS-wide shared resources."""
+    base = str(lock_dir).rstrip("/")
+    return f"{base}/vps.lock"
+
+
 def app_lock_path(app_name: str, *, lock_dir: str | Path = DEFAULT_LOCK_DIR) -> str:
     """Return the canonical POSIX lock file path for an application."""
     if not APP_NAME_RE.match(app_name):
         raise ValueError(f"Invalid application name for lock: {app_name!r}")
     base = str(lock_dir).rstrip("/")
     return f"{base}/app-{app_name}.lock"
+
+
+def lock_specs_for_app_operation(
+    app_name: str,
+    *,
+    lock_dir: str | Path = DEFAULT_LOCK_DIR,
+) -> list[LockSpec]:
+    """Return ordered lock specs for an app deploy/rollback: VPS (shared) -> app (exclusive)."""
+    return [
+        LockSpec(path=vps_lock_path(lock_dir=lock_dir), mode="shared"),
+        LockSpec(path=app_lock_path(app_name, lock_dir=lock_dir), mode="exclusive"),
+    ]
+
+
+def lock_specs_for_vps_operation(*, lock_dir: str | Path = DEFAULT_LOCK_DIR) -> list[LockSpec]:
+    """Return ordered lock specs for exclusive VPS provisioning: VPS (exclusive)."""
+    return [LockSpec(path=vps_lock_path(lock_dir=lock_dir), mode="exclusive")]
 
 
 def build_ssh_lock_command(
@@ -306,12 +334,31 @@ def acquire_app_lock(
     operation: str = "deploy",
     wait_timeout: float = 0.0,
 ) -> Generator[HeldLockSession, None, None]:
-    """Acquire the exclusive per-application lock before any mutation."""
-    lock_dir = target.lock_dir if isinstance(target, LocalLockTarget) else target.lock_dir
-    spec = LockSpec(path=app_lock_path(app_name, lock_dir=lock_dir), mode="exclusive")
+    """Acquire shared VPS lock then exclusive per-application lock before any mutation."""
+    specs = lock_specs_for_app_operation(app_name, lock_dir=target.lock_dir)
     with acquire_locks(
         target=target,
-        specs=[spec],
+        specs=specs,
+        operation=operation,
+        app_name=app_name,
+        wait_timeout=wait_timeout,
+    ) as session:
+        yield session
+
+
+@contextmanager
+def acquire_vps_lock(
+    *,
+    target: LockTarget,
+    operation: str = "provision",
+    app_name: str | None = None,
+    wait_timeout: float = 0.0,
+) -> Generator[HeldLockSession, None, None]:
+    """Acquire the exclusive VPS-wide lock protecting shared host resources."""
+    specs = lock_specs_for_vps_operation(lock_dir=target.lock_dir)
+    with acquire_locks(
+        target=target,
+        specs=specs,
         operation=operation,
         app_name=app_name,
         wait_timeout=wait_timeout,
