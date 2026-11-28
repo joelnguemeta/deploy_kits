@@ -13,6 +13,11 @@ from pydantic import ValidationError
 
 from deploykit.artifact import ArtifactError, package_release
 from deploykit.config import load_config
+from deploykit.diagnostics import (
+    collect_local_release_status,
+    collect_remote_release_status,
+    format_release_status,
+)
 from deploykit.locking import (
     LOCK_CONTENTION_EXIT_CODE,
     LocalLockTarget,
@@ -345,3 +350,79 @@ def lock(
 
     tracker.confirm_step(step)
     tracker.mark_succeeded()
+
+
+@app.command()
+def status(
+    config_file: Annotated[
+        Path,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to the deploykit.yml configuration file.",
+        ),
+    ] = Path("deploykit.yml"),
+    state_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--state-dir",
+            help="Directory storing confirmed steps and interrupted-operation state.",
+        ),
+    ] = None,
+    local_apps_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-apps-root",
+            help="Inspect a local apps root instead of querying the VPS over SSH.",
+        ),
+    ] = None,
+    http_base_url: Annotated[
+        str,
+        typer.Option(
+            "--http-base-url",
+            help="Base URL used to probe Nginx health and frontend release marker.",
+        ),
+    ] = "http://127.0.0.1",
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit release status report as JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Display last confirmed step, migrations, current target, and observed HTTP versions."""
+    try:
+        config = load_config(config_file)
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        yaml.YAMLError,
+        TypeError,
+        ValidationError,
+    ) as exc:
+        typer.echo(f"Invalid configuration: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    resolved_state_dir = state_dir or (config_file.resolve().parent / ".deploykit-state")
+
+    if local_apps_root is not None:
+        report = collect_local_release_status(
+            app_name=config.app.name,
+            domain=config.app.domain,
+            state_dir=resolved_state_dir,
+            apps_root=local_apps_root,
+            healthcheck_path=config.backend.healthcheck_path,
+            http_base_url=http_base_url,
+        )
+    else:
+        report = collect_remote_release_status(
+            config,
+            state_dir=resolved_state_dir,
+            http_base_url=http_base_url,
+        )
+
+    if as_json:
+        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+    else:
+        typer.echo(format_release_status(report))
