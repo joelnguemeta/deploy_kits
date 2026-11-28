@@ -19,3 +19,10 @@
       vars:
         release_activate_app_name: "{{ app_name }}"
         release_activate_release_id: "{{ release_id }}"
+
+    - role: release_verify
+      vars:
+        release_verify_app_name: "{{ app_name }}"
+        release_verify_release_id: "{{ release_id }}"
+        release_verify_domain: "{{ app_domain }}"
+        release_verify_healthcheck_path: "{{ app_healthcheck_path | default('/healthz/') }}"

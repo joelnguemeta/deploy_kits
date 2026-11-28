@@ -1,0 +1,15 @@
+---
+# Version contract verified through the public Nginx virtual host after activation:
+#   backend : GET <healthcheck_path> -> HTTP 200 JSON {"release_id": "<id>"}; the id is acquired by the
+#             Django process at start-up (DEPLOYKIT_RELEASE_ID), so a worker that survived a switch of
+#             `current` keeps announcing its own, older release.
+#   frontend: GET /deploykit-release.json -> HTTP 200 JSON {"release_id": "<id>"}, written into the
+#             React build by `deploykit package`.
+release_verify_app_name: ""
+release_verify_release_id: ""
+release_verify_domain: ""
+release_verify_healthcheck_path: /healthz/
+release_verify_frontend_marker_path: /deploykit-release.json
+release_verify_base_url: http://127.0.0.1
+release_verify_retries: 15
+release_verify_delay: 1

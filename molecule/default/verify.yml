@@ -241,7 +241,7 @@
                   app = os.environ.get("APP_MARKER", "unknown")
                   if self.path == "/healthz/":
                       status, ctype = 200, "application/json"
-                      body = json.dumps({"app": app, "pid": os.getpid(), "path": self.path, "release": os.environ.get("DEPLOYKIT_RELEASE_ID", "")}).encode("utf-8")
+                      body = json.dumps({"app": app, "pid": os.getpid(), "path": self.path, "release_id": os.environ.get("DEPLOYKIT_RELEASE_ID", "")}).encode("utf-8")
                   elif self.path == "/api/ping/":
                       status, ctype = 200, "application/json"
                       body = json.dumps({"ok": True, "app": app}).encode("utf-8")
@@ -1119,6 +1119,7 @@
                     ("backend/requirements.txt", b"\n"),
                     ("backend/manage.py", manage),
                     ("frontend_dist/index.html", b"<html>a2</html>"),
+                    ("frontend_dist/deploykit-release.json", b'{"release_id": "a2"}\n'),
                 ]:
                     info = tarfile.TarInfo(name=arc)
                     info.size = len(data)
@@ -1248,6 +1249,179 @@
           - issue23_pids_after.results[0].stdout != issue23_pids_before.results[0].stdout
           - issue23_pids_after.results[0].stdout | int > 0
           - issue23_pids_after.results[1].stdout == issue23_pids_before.results[1].stdout
-          - (issue23_after.results[3].stdout | from_json).release == "a2"
+          - (issue23_after.results[3].stdout | from_json).release_id == "a2"
           - (issue23_after.results[4].stdout | from_json).app == "beta"
           - issue23_pid_repeat.stdout == issue23_pids_after.results[0].stdout
+
+    # --- Issue #24: Versions actually served over HTTP through the virtual host ---
+    - name: Build app_alpha releases a3 (matching build) and a4 (stale React build) on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue24")
+            out.mkdir(parents=True, exist_ok=True)
+            manage = (
+                "import os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'collectstatic':\n"
+                "    root = pathlib.Path(os.environ['DJANGO_STATIC_ROOT'])\n"
+                "    root.mkdir(parents=True, exist_ok=True)\n"
+                "    (root / 'app.css').write_text('x')\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == 'migrate' and '--plan' in args:\n"
+                "    print('No planned migration operations.')\n"
+                "sys.exit(0)\n"
+            ).encode("utf-8")
+            def make(release_id, marker_release):
+                manifest = json.dumps({
+                    "schema_version": 1,
+                    "app_name": "app_alpha",
+                    "release_id": release_id,
+                    "backend_revision": "aaaaaaa",
+                    "frontend_revision": "bbbbbbb",
+                    "packaged_at": "2026-11-28T12:00:00Z",
+                }).encode("utf-8")
+                marker = json.dumps({"release_id": marker_release}).encode("utf-8")
+                p = out / f"alpha-{release_id}.tar.gz"
+                with tarfile.open(p, "w:gz") as tf:
+                    for arc, data in [
+                        ("manifest.json", manifest),
+                        ("backend/requirements.txt", b"\n"),
+                        ("backend/manage.py", manage),
+                        ("frontend_dist/index.html", b"<html>spa</html>"),
+                        ("frontend_dist/deploykit-release.json", marker),
+                    ]:
+                        info = tarfile.TarInfo(name=arc)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                return {"path": str(p), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
+            print(json.dumps({"a3": make("a3", "a3"), "a4": make("a4", "a3")}))
+      register: issue24_archives_raw
+      changed_when: false
+
+    - name: Parse issue 24 archive metadata
+      ansible.builtin.set_fact:
+        issue24_archives: "{{ issue24_archives_raw.stdout | from_json }}"
+
+    - name: Prepare app_alpha releases a3 and a4 without activating them
+      ansible.builtin.include_role:
+        name: "{{ item.1 }}"
+      vars:
+        release_prepare_app_name: app_alpha
+        release_prepare_release_id: "{{ item.0 }}"
+        release_prepare_archive_src: "{{ issue24_archives[item.0].path }}"
+        release_prepare_archive_sha256: "{{ issue24_archives[item.0].sha }}"
+        release_venv_app_name: app_alpha
+        release_venv_release_id: "{{ item.0 }}"
+        release_static_app_name: app_alpha
+        release_static_release_id: "{{ item.0 }}"
+        release_migrate_app_name: app_alpha
+        release_migrate_release_id: "{{ item.0 }}"
+        release_migrate_allow_migrations: false
+      loop: "{{ ['a3', 'a4'] | product(['release_prepare', 'release_venv', 'release_static', 'release_migrate']) | list }}"
+
+    - name: Install the Unix-socket WSGI stub as gunicorn in releases a3 and a4
+      ansible.builtin.copy:
+        src: /opt/apps/app_alpha/releases/r1/.venv/bin/gunicorn
+        dest: "/opt/apps/app_alpha/releases/{{ item }}/.venv/bin/gunicorn"
+        remote_src: true
+        owner: root
+        group: app_alpha
+        mode: "0750"
+      loop:
+        - a3
+        - a4
+
+    - name: Verify matching backend and frontend markers for the active release a2
+      ansible.builtin.include_role:
+        name: release_verify
+      vars:
+        release_verify_app_name: app_alpha
+        release_verify_release_id: a2
+        release_verify_domain: alpha.example.test
+        release_verify_retries: 2
+
+    - name: Simulate a stale backend worker (current moved to a3 without restarting the service)
+      ansible.builtin.file:
+        src: /opt/apps/app_alpha/releases/a3
+        dest: /opt/apps/app_alpha/current
+        state: link
+        force: true
+        owner: root
+        group: app_alpha
+
+    - name: Verify a3 while the old worker is still alive (must fail on the backend)
+      block:
+        - name: Run release verification expecting a3
+          ansible.builtin.include_role:
+            name: release_verify
+          vars:
+            release_verify_app_name: app_alpha
+            release_verify_release_id: a3
+            release_verify_domain: alpha.example.test
+            release_verify_retries: 2
+
+        - name: Fail if the stale backend was accepted
+          ansible.builtin.fail:
+            msg: "Stale backend worker should have been rejected."
+      rescue:
+        - name: Record stale backend failure message
+          ansible.builtin.set_fact:
+            issue24_stale_backend_msg: "{{ ansible_failed_result.msg }}"
+
+    - name: Restart app_alpha so the backend serves a3 and verify again
+      ansible.builtin.systemd_service:
+        name: deploykit-app_alpha-web.service
+        state: restarted
+
+    - name: Verify a3 after restart (backend and frontend both a3)
+      ansible.builtin.include_role:
+        name: release_verify
+      vars:
+        release_verify_app_name: app_alpha
+        release_verify_release_id: a3
+        release_verify_domain: alpha.example.test
+
+    - name: Activate a4 whose React build still carries the a3 marker
+      ansible.builtin.include_role:
+        name: release_activate
+      vars:
+        release_activate_app_name: app_alpha
+        release_activate_release_id: a4
+
+    - name: Verify a4 (backend serves a4, frontend serves stale a3 build; must fail)
+      block:
+        - name: Run release verification expecting a4
+          ansible.builtin.include_role:
+            name: release_verify
+          vars:
+            release_verify_app_name: app_alpha
+            release_verify_release_id: a4
+            release_verify_domain: alpha.example.test
+            release_verify_retries: 2
+
+        - name: Fail if the stale frontend build was accepted
+          ansible.builtin.fail:
+            msg: "Stale React build should have been rejected."
+      rescue:
+        - name: Record stale frontend failure message
+          ansible.builtin.set_fact:
+            issue24_stale_frontend_msg: "{{ ansible_failed_result.msg }}"
+
+    - name: Assert both stale cases fail delivery with explicit messages
+      ansible.builtin.assert:
+        that:
+          - issue24_stale_backend_msg is defined
+          - "'Backend' in issue24_stale_backend_msg"
+          - "\"'a2'\" in issue24_stale_backend_msg"
+          - "\"expected 'a3'\" in issue24_stale_backend_msg"
+          - issue24_stale_frontend_msg is defined
+          - "'Frontend' in issue24_stale_frontend_msg"
+          - "\"'a3'\" in issue24_stale_frontend_msg"
+          - "\"expected 'a4'\" in issue24_stale_frontend_msg"
