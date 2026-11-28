@@ -79,3 +79,15 @@ def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
     assert "app_isolation" in role_names
     assert "postgresql_app" in role_names
     assert "gunicorn_app" in role_names
+
+
+def test_prepare_release_playbook_is_discoverable_and_uses_release_prepare() -> None:
+    playbook = get_playbook("prepare_release.yml")
+    content = yaml.safe_load(playbook.read_text(encoding="utf-8"))
+
+    assert isinstance(content, list)
+    assert len(content) == 1
+    play = content[0]
+    assert play["become"] is True
+    role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
+    assert role_names == ["release_prepare"]

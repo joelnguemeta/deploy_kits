@@ -350,3 +350,137 @@
           - pids_after.results[0].stdout != pids_before.results[0].stdout
           - pids_after.results[1].stdout == pids_before.results[1].stdout
           - "'\"app\": \"alpha\"' in www_sock_alpha_after.stdout"
+
+    # --- Issue #18: Prepare immutable release without modifying current ---
+    - name: Build two synthetic release archives (r2 and r2-conflicting) on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue18")
+            out.mkdir(parents=True, exist_ok=True)
+            def make_archive(name, marker):
+                p = out / name
+                manifest = json.dumps({
+                    "schema_version": 1,
+                    "app_name": "app_beta",
+                    "release_id": "r2",
+                    "backend_revision": "1111111",
+                    "frontend_revision": "2222222",
+                    "packaged_at": "2026-11-28T12:00:00Z",
+                }).encode("utf-8")
+                with tarfile.open(p, "w:gz") as tf:
+                    for arc, data in [
+                        ("manifest.json", manifest),
+                        ("backend/manage.py", f"# {marker}\n".encode("utf-8")),
+                        ("frontend_dist/index.html", f"<html>{marker}</html>".encode("utf-8")),
+                    ]:
+                        info = tarfile.TarInfo(name=arc)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                return hashlib.sha256(p.read_bytes()).hexdigest()
+            print(json.dumps({
+                "r2_path": str(out / "beta-r2.tar.gz"),
+                "r2_sha": make_archive("beta-r2.tar.gz", "beta-release-2"),
+                "r2_conflict_path": str(out / "beta-r2-conflict.tar.gz"),
+                "r2_conflict_sha": make_archive("beta-r2-conflict.tar.gz", "beta-release-2-tampered"),
+            }))
+      register: issue18_archives_raw
+      changed_when: false
+
+    - name: Parse controller-built archive metadata
+      ansible.builtin.set_fact:
+        issue18_archives: "{{ issue18_archives_raw.stdout | from_json }}"
+
+    - name: Record current symlink targets of app_alpha and app_beta before preparing B r2
+      ansible.builtin.stat:
+        path: "/opt/apps/{{ item }}/current"
+      register: current_before_prepare
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Prepare release r2 for app_beta while app_alpha serves traffic
+      ansible.builtin.include_role:
+        name: release_prepare
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: r2
+        release_prepare_archive_src: "{{ issue18_archives.r2_path }}"
+        release_prepare_archive_sha256: "{{ issue18_archives.r2_sha }}"
+
+    - name: Record current symlink targets after preparing B r2
+      ansible.builtin.stat:
+        path: "/opt/apps/{{ item }}/current"
+      register: current_after_prepare
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Verify app_alpha still serves traffic after preparing B r2
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "curl -sSf --unix-socket /run/deploykit/app_alpha/web.sock http://localhost/healthz/"
+      register: alpha_after_beta_prepare
+      changed_when: false
+
+    - name: Verify www-data can read prepared frontend_dist/index.html of B r2
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "cat /opt/apps/app_beta/releases/r2/frontend_dist/index.html"
+      register: www_read_beta_r2_front
+      changed_when: false
+
+    - name: Verify www-data cannot read prepared backend code of B r2
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "cat /opt/apps/app_beta/releases/r2/backend/manage.py"
+      register: www_read_beta_r2_back
+      failed_when: false
+      changed_when: false
+
+    - name: Verify app_beta cannot tamper with its prepared .artifact.sha256
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_beta -c "printf 'tamper\n' > /opt/apps/app_beta/releases/r2/.artifact.sha256"
+      register: beta_tamper_sha
+      failed_when: false
+      changed_when: false
+
+    - name: Verify reusing release_id r2 with a different SHA-256 is refused
+      block:
+        - name: Attempt conflicting reuse of release_id r2 with different digest
+          ansible.builtin.include_role:
+            name: release_prepare
+          vars:
+            release_prepare_app_name: app_beta
+            release_prepare_release_id: r2
+            release_prepare_archive_src: "{{ issue18_archives.r2_conflict_path }}"
+            release_prepare_archive_sha256: "{{ issue18_archives.r2_conflict_sha }}"
+
+        - name: Fail if conflicting release_id reuse was unexpectedly accepted
+          ansible.builtin.fail:
+            msg: "Conflicting release_id reuse should have been rejected."
+      rescue:
+        - name: Mark conflicting release_id reuse as properly rejected
+          ansible.builtin.set_fact:
+            issue18_conflict_rejected: true
+
+    - name: Read final .artifact.sha256 of B r2
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/releases/r2/.artifact.sha256
+      register: beta_r2_final_sha
+
+    - name: Assert release preparation preserved current, permissions, and immutability
+      ansible.builtin.assert:
+        that:
+          - current_before_prepare.results[0].stat.lnk_source == current_after_prepare.results[0].stat.lnk_source
+          - current_before_prepare.results[1].stat.lnk_source == current_after_prepare.results[1].stat.lnk_source
+          - current_after_prepare.results[1].stat.lnk_source == "/opt/apps/app_beta/releases/r1"
+          - "'\"app\": \"alpha\"' in alpha_after_beta_prepare.stdout"
+          - www_read_beta_r2_front.stdout == "<html>beta-release-2</html>"
+          - www_read_beta_r2_back.rc != 0
+          - beta_tamper_sha.rc != 0
+          - issue18_conflict_rejected | default(false) | bool
+          - (beta_r2_final_sha.content | b64decode | trim) == issue18_archives.r2_sha

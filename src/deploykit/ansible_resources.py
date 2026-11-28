@@ -10,6 +10,7 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "requirements.yml",
     "playbooks/bootstrap.yml",
     "playbooks/provision.yml",
+    "playbooks/prepare_release.yml",
     "roles/base/defaults/main.yml",
     "roles/base/handlers/main.yml",
     "roles/base/meta/main.yml",
@@ -26,6 +27,10 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/gunicorn_app/meta/main.yml",
     "roles/gunicorn_app/tasks/main.yml",
     "roles/gunicorn_app/templates/deploykit-web.service.j2",
+    "roles/release_prepare/defaults/main.yml",
+    "roles/release_prepare/files/verify_and_extract.py",
+    "roles/release_prepare/meta/main.yml",
+    "roles/release_prepare/tasks/main.yml",
 )
 
 
