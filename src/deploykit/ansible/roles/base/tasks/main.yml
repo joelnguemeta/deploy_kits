@@ -1,14 +1,14 @@
 ---
 - name: Install shared base packages for PostgreSQL, Nginx, and Python
   ansible.builtin.apt:
-    name: "{{ deploykit_base_packages }}"
+    name: "{{ base_packages }}"
     state: present
     update_cache: true
     cache_valid_time: 3600
 
 - name: Create root directory for deployed applications
   ansible.builtin.file:
-    path: "{{ deploykit_apps_root }}"
+    path: "{{ base_apps_root }}"
     state: directory
     owner: root
     group: root
@@ -20,12 +20,12 @@
     owner: root
     group: root
     mode: "0644"
-    content: "d {{ deploykit_runtime_dir }} 0755 root root -\n"
+    content: "d {{ base_runtime_dir }} 0755 root root -\n"
   notify: Apply systemd-tmpfiles
 
 - name: Ensure DeployKit runtime directory exists
   ansible.builtin.file:
-    path: "{{ deploykit_runtime_dir }}"
+    path: "{{ base_runtime_dir }}"
     state: directory
     owner: root
     group: root
@@ -61,7 +61,7 @@
 
 - name: Restrict PostgreSQL to localhost connections
   ansible.builtin.lineinfile:
-    path: "/etc/postgresql/{{ deploykit_postgres_version }}/main/postgresql.conf"
+    path: "/etc/postgresql/{{ base_postgres_version }}/main/postgresql.conf"
     regexp: "^#?listen_addresses\\s*="
     line: "listen_addresses = 'localhost'"
   notify: Restart postgresql

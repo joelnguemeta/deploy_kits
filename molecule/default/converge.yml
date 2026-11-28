@@ -1,0 +1,3 @@
+---
+- name: Converge using the bundled bootstrap playbook
+  ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/bootstrap.yml

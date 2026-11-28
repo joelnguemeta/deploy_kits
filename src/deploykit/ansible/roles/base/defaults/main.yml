@@ -1,8 +1,8 @@
 ---
-deploykit_apps_root: /opt/apps
-deploykit_runtime_dir: /run/deploykit
-deploykit_postgres_version: "16"
-deploykit_base_packages:
+base_apps_root: /opt/apps
+base_runtime_dir: /run/deploykit
+base_postgres_version: "16"
+base_packages:
   - acl
   - ca-certificates
   - curl
