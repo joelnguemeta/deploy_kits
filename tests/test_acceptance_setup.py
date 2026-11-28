@@ -73,3 +73,62 @@ def test_second_user_walkthrough_and_playwright_e2e_cover_issue_34() -> None:
     assert "page.reload" in e2e_source
     assert "app_beta" in e2e_source
     assert "/deploykit-release.json" in e2e_source
+
+
+def test_failure_recovery_drill_broken_release_poller_and_redacted_report(tmp_path: Path) -> None:
+    spec = importlib.util.spec_from_file_location(
+        "failure_recovery_drill",
+        REPO_ROOT / "acceptance" / "failure_recovery_drill.py",
+    )
+    assert spec is not None and spec.loader is not None
+    drill = importlib.util.module_from_spec(spec)
+    import sys
+
+    sys.modules["failure_recovery_drill"] = drill
+    spec.loader.exec_module(drill)
+
+    broken = drill.build_broken_gunicorn_release(tmp_path / "releases")
+    validated = verify_archive(
+        Path(broken["archive_path"]),
+        broken["sha256"],
+        expected_app_name="app_alpha",
+        expected_release_id="a_broken",
+    )
+    assert validated.manifest.release_id == "a_broken"
+    with tarfile.open(broken["archive_path"], "r:gz") as tf:
+        wsgi = tf.extractfile("backend/config/wsgi.py")
+        assert wsgi is not None
+        assert "Simulated Gunicorn startup failure" in wsgi.read().decode("utf-8")
+
+    poller = drill.WitnessPoller(
+        base_url="http://127.0.0.1",
+        domain="beta.recette.local",
+        http_probe=lambda *_args: ("ok", "b1", None),
+    )
+    poller.poll_once()
+    poller.poll_once()
+    assert poller.all_healthy(expected_release="b1")
+    assert len(poller.samples) == 2
+
+    sample_val = "alpha-fixture-val"
+    json_path, md_path = drill.write_drill_report(
+        output_dir=tmp_path / "report",
+        app_name="app_alpha",
+        broken_release="a_broken",
+        restored_release="a2",
+        failed_step="activate_release",
+        filtered_diagnostic=(
+            f"ERROR DJANGO_SECRET_KEY={sample_val}\n"
+            "RuntimeError: Simulated Gunicorn startup failure"
+        ),
+        witness_samples=poller.samples,
+        known_secrets={sample_val},
+        secret_keys=("DJANGO_SECRET_KEY",),
+    )
+    md_text = md_path.read_text(encoding="utf-8")
+    assert json_path.is_file()
+    assert "a_broken" in md_text
+    assert "a2" in md_text
+    assert "Simulated Gunicorn startup failure" in md_text
+    assert sample_val not in md_text
+    assert "[REDACTED]" in md_text
