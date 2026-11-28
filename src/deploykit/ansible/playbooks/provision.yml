@@ -14,15 +14,23 @@
           DeployKit V1 requires Ubuntu 24.04.
           Detected: {{ ansible_distribution }} {{ ansible_distribution_version }}.
 
-    - name: Verify application name is provided
+    - name: Verify application name and database password are provided
       ansible.builtin.assert:
         that:
           - app_name is defined
           - app_name | string | length > 0
-        fail_msg: "Variable 'app_name' is required to provision an application."
+          - app_db_password is defined
+          - app_db_password | string | length > 0
+        fail_msg: "Variables 'app_name' and 'app_db_password' are required to provision an application."
+      no_log: true
 
   roles:
     - role: app_isolation
       vars:
         app_isolation_name: "{{ app_name }}"
         app_isolation_env_content: "{{ app_env_content | default('') }}"
+
+    - role: postgresql_app
+      vars:
+        postgresql_app_name: "{{ app_name }}"
+        postgresql_app_db_password: "{{ app_db_password }}"

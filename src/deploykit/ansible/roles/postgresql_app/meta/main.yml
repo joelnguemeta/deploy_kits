@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: postgresql_app
+  author: deploykit
+  description: Provision an isolated PostgreSQL role, database, and restricted privileges per application.
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+dependencies: []
