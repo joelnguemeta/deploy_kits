@@ -6,6 +6,7 @@
   ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/provision.yml
   vars:
     app_name: app_alpha
+    app_domain: alpha.example.test
     app_db_password: alpha_test_db_password_only
     app_env_content: |
       DJANGO_SECRET_KEY=alpha-test-secret-only
@@ -15,6 +16,7 @@
   ansible.builtin.import_playbook: ../../src/deploykit/ansible/playbooks/provision.yml
   vars:
     app_name: app_beta
+    app_domain: beta.example.test
     app_db_password: beta_test_db_password_only
     app_env_content: |
       DJANGO_SECRET_KEY=beta-test-secret-only
