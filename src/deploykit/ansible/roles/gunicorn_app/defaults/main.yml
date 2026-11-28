@@ -1,0 +1,9 @@
+---
+gunicorn_app_name: ""
+gunicorn_app_wsgi_module: config.wsgi:application
+gunicorn_app_workers: 2
+gunicorn_app_graceful_timeout: 30
+gunicorn_app_stop_timeout: 40
+gunicorn_app_apps_root: /opt/apps
+gunicorn_app_runtime_dir: /run/deploykit
+gunicorn_app_www_user: www-data

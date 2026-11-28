@@ -34,3 +34,9 @@
       vars:
         postgresql_app_name: "{{ app_name }}"
         postgresql_app_db_password: "{{ app_db_password }}"
+
+    - role: gunicorn_app
+      vars:
+        gunicorn_app_name: "{{ app_name }}"
+        gunicorn_app_wsgi_module: "{{ app_wsgi_module | default('config.wsgi:application') }}"
+        gunicorn_app_workers: "{{ app_workers | default(2) }}"

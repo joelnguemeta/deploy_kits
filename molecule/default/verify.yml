@@ -204,3 +204,149 @@
           - alpha_to_beta_db.rc != 0
           - beta_to_alpha_db.rc != 0
           - alpha_rolsuper.stdout | trim == "f"
+
+    # --- Issue #17: Gunicorn systemd services, Nginx Unix sockets, and PID isolation ---
+    - name: Create sample release directories for app_alpha and app_beta
+      ansible.builtin.file:
+        path: "/opt/apps/{{ item.app }}/releases/r1/{{ item.subdir }}"
+        state: directory
+        owner: root
+        group: "{{ item.app }}"
+        mode: "0750"
+      loop:
+        - { app: app_alpha, subdir: backend }
+        - { app: app_alpha, subdir: .venv/bin }
+        - { app: app_beta, subdir: backend }
+        - { app: app_beta, subdir: .venv/bin }
+
+    - name: Install lightweight Unix-socket WSGI stub as .venv/bin/gunicorn for A and B
+      ansible.builtin.copy:
+        dest: "/opt/apps/{{ item }}/releases/r1/.venv/bin/gunicorn"
+        owner: root
+        group: "{{ item }}"
+        mode: "0750"
+        content: |
+          #!/usr/bin/env python3
+          import http.server, json, os, signal, socketserver, sys
+          sock_path = None
+          args = sys.argv[1:]
+          for i, arg in enumerate(args):
+              if arg == "--bind" and i + 1 < len(args) and args[i + 1].startswith("unix:"):
+                  sock_path = args[i + 1].split("unix:", 1)[1]
+          assert sock_path, f"Missing unix bind socket in {args}"
+          if os.path.exists(sock_path):
+              os.unlink(sock_path)
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = json.dumps({
+                      "app": os.environ.get("APP_MARKER", "unknown"),
+                      "pid": os.getpid(),
+                      "path": self.path,
+                  }).encode("utf-8")
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, format, *a):
+                  pass
+          class UnixHTTPServer(socketserver.UnixStreamServer):
+              allow_reuse_address = True
+          srv = UnixHTTPServer(sock_path, Handler)
+          signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+          srv.serve_forever()
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Point current symlink to sample release r1 for app_alpha and app_beta
+      ansible.builtin.file:
+        src: "/opt/apps/{{ item }}/releases/r1"
+        dest: "/opt/apps/{{ item }}/current"
+        state: link
+        owner: root
+        group: "{{ item }}"
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Start Gunicorn systemd services for app_alpha and app_beta
+      ansible.builtin.systemd_service:
+        name: "deploykit-{{ item }}-web.service"
+        state: started
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Wait for app_alpha and app_beta Unix sockets to be created
+      ansible.builtin.wait_for:
+        path: "/run/deploykit/{{ item }}/web.sock"
+        timeout: 15
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Query app_alpha Unix socket as www-data (Nginx user)
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "curl -sSf --unix-socket /run/deploykit/app_alpha/web.sock http://localhost/healthz/"
+      register: www_sock_alpha
+      changed_when: false
+
+    - name: Query app_beta Unix socket as www-data (Nginx user)
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "curl -sSf --unix-socket /run/deploykit/app_beta/web.sock http://localhost/healthz/"
+      register: www_sock_beta
+      changed_when: false
+
+    - name: Verify app_alpha cannot connect to app_beta Unix socket
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_alpha -c "curl -sSf --unix-socket /run/deploykit/app_beta/web.sock http://localhost/healthz/"
+      register: alpha_sock_beta
+      failed_when: false
+      changed_when: false
+
+    - name: Capture MainPID of app_alpha and app_beta before restarting app_alpha
+      ansible.builtin.command:
+        cmd: "systemctl show -p MainPID --value deploykit-{{ item }}-web.service"
+      register: pids_before
+      changed_when: false
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Restart only app_alpha Gunicorn service
+      ansible.builtin.systemd_service:
+        name: deploykit-app_alpha-web.service
+        state: restarted
+
+    - name: Wait for app_alpha Unix socket after restart
+      ansible.builtin.wait_for:
+        path: /run/deploykit/app_alpha/web.sock
+        timeout: 15
+
+    - name: Capture MainPID of app_alpha and app_beta after restarting app_alpha
+      ansible.builtin.command:
+        cmd: "systemctl show -p MainPID --value deploykit-{{ item }}-web.service"
+      register: pids_after
+      changed_when: false
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Query app_alpha Unix socket as www-data after restart
+      ansible.builtin.command:
+        cmd: su -s /bin/sh www-data -c "curl -sSf --unix-socket /run/deploykit/app_alpha/web.sock http://localhost/healthz/"
+      register: www_sock_alpha_after
+      changed_when: false
+
+    - name: Assert Nginx socket access, cross-app socket isolation, and unchanged PID for app_beta
+      ansible.builtin.assert:
+        that:
+          - "'\"app\": \"alpha\"' in www_sock_alpha.stdout"
+          - "'\"app\": \"beta\"' in www_sock_beta.stdout"
+          - alpha_sock_beta.rc != 0
+          - pids_before.results[0].stdout | int > 0
+          - pids_before.results[1].stdout | int > 0
+          - pids_after.results[0].stdout != pids_before.results[0].stdout
+          - pids_after.results[1].stdout == pids_before.results[1].stdout
+          - "'\"app\": \"alpha\"' in www_sock_alpha_after.stdout"

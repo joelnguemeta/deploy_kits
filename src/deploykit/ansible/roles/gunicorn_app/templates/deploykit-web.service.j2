@@ -1,0 +1,19 @@
+[Unit]
+Description=DeployKit Gunicorn web service for {{ gunicorn_app_name }}
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User={{ gunicorn_app_name }}
+Group={{ gunicorn_app_name }}
+WorkingDirectory={{ gunicorn_app_apps_root }}/{{ gunicorn_app_name }}/current/backend
+EnvironmentFile={{ gunicorn_app_apps_root }}/{{ gunicorn_app_name }}/shared/.env
+EnvironmentFile=-{{ gunicorn_app_apps_root }}/{{ gunicorn_app_name }}/current/.deploykit-release.env
+UMask=0007
+ExecStart={{ gunicorn_app_apps_root }}/{{ gunicorn_app_name }}/current/.venv/bin/gunicorn --workers {{ gunicorn_app_workers }} --bind unix:{{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }}/web.sock --graceful-timeout {{ gunicorn_app_graceful_timeout }} {{ gunicorn_app_wsgi_module }}
+TimeoutStopSec={{ gunicorn_app_stop_timeout }}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
