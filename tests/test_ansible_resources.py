@@ -64,6 +64,7 @@ def test_required_ansible_files_include_bootstrap_and_base_templates() -> None:
     assert "roles/base/templates/nginx_default_reject.conf.j2" in REQUIRED_ANSIBLE_FILES
     assert "roles/app_isolation/tasks/main.yml" in REQUIRED_ANSIBLE_FILES
     assert "roles/postgresql_app/tasks/main.yml" in REQUIRED_ANSIBLE_FILES
+    assert "roles/gunicorn_app/templates/deploykit-web.service.j2" in REQUIRED_ANSIBLE_FILES
 
 
 def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
@@ -77,3 +78,4 @@ def test_provision_playbook_is_discoverable_and_uses_app_isolation() -> None:
     role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
     assert "app_isolation" in role_names
     assert "postgresql_app" in role_names
+    assert "gunicorn_app" in role_names

@@ -21,6 +21,11 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/postgresql_app/defaults/main.yml",
     "roles/postgresql_app/meta/main.yml",
     "roles/postgresql_app/tasks/main.yml",
+    "roles/gunicorn_app/defaults/main.yml",
+    "roles/gunicorn_app/handlers/main.yml",
+    "roles/gunicorn_app/meta/main.yml",
+    "roles/gunicorn_app/tasks/main.yml",
+    "roles/gunicorn_app/templates/deploykit-web.service.j2",
 )
 
 

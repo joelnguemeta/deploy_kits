@@ -1,0 +1,62 @@
+---
+- name: Validate Gunicorn application settings
+  ansible.builtin.assert:
+    that:
+      - gunicorn_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - gunicorn_app_wsgi_module is match('^[a-zA-Z_][a-zA-Z0-9_.]*:[a-zA-Z_][a-zA-Z0-9_]*$')
+      - gunicorn_app_workers | int >= 1
+      - gunicorn_app_stop_timeout | int > gunicorn_app_graceful_timeout | int
+    fail_msg: "Invalid Gunicorn role configuration for {{ gunicorn_app_name }}."
+
+- name: Persist per-application socket directory via tmpfiles.d
+  ansible.builtin.copy:
+    dest: "/etc/tmpfiles.d/deploykit-{{ gunicorn_app_name }}.conf"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      d {{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }} 0750 {{ gunicorn_app_name }} {{ gunicorn_app_name }} -
+      a+ {{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }} - - - - u:{{ gunicorn_app_www_user }}:rwx,d:u:{{ gunicorn_app_www_user }}:rwx
+  notify: Apply systemd-tmpfiles for Gunicorn runtime socket directory
+
+- name: Ensure per-application socket directory exists
+  ansible.builtin.file:
+    path: "{{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }}"
+    state: directory
+    owner: "{{ gunicorn_app_name }}"
+    group: "{{ gunicorn_app_name }}"
+    mode: "0750"
+
+- name: Grant Nginx access ACL on application socket directory
+  ansible.posix.acl:
+    path: "{{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }}"
+    entity: "{{ gunicorn_app_www_user }}"
+    etype: user
+    permissions: rwx
+    state: present
+
+- name: Grant Nginx default ACL for Unix socket created by Gunicorn
+  ansible.posix.acl:
+    path: "{{ gunicorn_app_runtime_dir }}/{{ gunicorn_app_name }}"
+    entity: "{{ gunicorn_app_www_user }}"
+    etype: user
+    permissions: rwx
+    default: true
+    state: present
+
+- name: Install systemd unit for application Gunicorn service
+  ansible.builtin.template:
+    src: deploykit-web.service.j2
+    dest: "/etc/systemd/system/deploykit-{{ gunicorn_app_name }}-web.service"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd daemon
+
+- name: Flush handlers before enabling Gunicorn systemd unit
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable Gunicorn systemd service for application
+  ansible.builtin.systemd_service:
+    name: "deploykit-{{ gunicorn_app_name }}-web.service"
+    enabled: true

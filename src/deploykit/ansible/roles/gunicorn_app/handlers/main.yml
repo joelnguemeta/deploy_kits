@@ -1,0 +1,9 @@
+---
+- name: Apply systemd-tmpfiles for Gunicorn runtime socket directory
+  ansible.builtin.command:
+    cmd: "systemd-tmpfiles --create /etc/tmpfiles.d/deploykit-{{ gunicorn_app_name }}.conf"
+  changed_when: false
+
+- name: Reload systemd daemon
+  ansible.builtin.systemd_service:
+    daemon_reload: true
