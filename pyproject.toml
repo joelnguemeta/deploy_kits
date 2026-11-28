@@ -11,13 +11,18 @@ requires-python = ">=3.11"
 dependencies = [
     "pydantic>=2.9,<3.0",
     "pyyaml>=6.0,<7.0",
+    "typer>=0.12,<1.0",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3,<9.0",
     "ruff>=0.8,<1.0",
+    "ty>=0.0.1a0",
 ]
+
+[project.scripts]
+deploykit = "deploykit.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/deploykit"]
@@ -29,3 +34,8 @@ testpaths = ["tests"]
 line-length = 100
 target-version = "py311"
 
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ty.environment]
+python-version = "3.12"

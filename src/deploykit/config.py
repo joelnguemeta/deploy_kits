@@ -10,16 +10,12 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 APP_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,29}$")
-DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
-)
+DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 WSGI_MODULE_RE = re.compile(
     r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*:[a-zA-Z_][a-zA-Z0-9_]*$"
 )
-PYTHON_MODULE_RE = re.compile(
-    r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$"
-)
+PYTHON_MODULE_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(?:\.[a-zA-Z_][a-zA-Z0-9_]*)*$")
 SHELL_UNSAFE_CHARS = frozenset(";|&$`'\"\\\n\r\t")
 
 
@@ -128,7 +124,9 @@ class BackendConfig(StrictConfigModel):
 
     path: str = Field(description="Relative path to the Django backend directory.")
     wsgi_module: str = Field(
-        description="WSGI callable in 'module.path:application' format (e.g. config.wsgi:application).",
+        description=(
+            "WSGI callable in 'module.path:application' format (e.g. config.wsgi:application)."
+        ),
     )
     settings_module: str | None = Field(
         default=None,
@@ -153,9 +151,7 @@ class BackendConfig(StrictConfigModel):
     @classmethod
     def validate_wsgi_module(cls, value: str) -> str:
         if not WSGI_MODULE_RE.match(value):
-            raise ValueError(
-                "backend.wsgi_module must be in 'module.path:application' format."
-            )
+            raise ValueError("backend.wsgi_module must be in 'module.path:application' format.")
         return value
 
     @field_validator("settings_module")
@@ -195,7 +191,10 @@ class SecretsConfig(StrictConfigModel):
 
     env_file: str | None = Field(
         default=None,
-        description="Optional absolute path to the remote .env file on the VPS (defaults to /opt/apps/<app>/shared/.env).",
+        description=(
+            "Optional absolute path to the remote .env file on the VPS "
+            "(defaults to /opt/apps/<app>/shared/.env)."
+        ),
     )
     required: tuple[str, ...] = Field(
         min_length=1,
@@ -216,11 +215,13 @@ class SecretsConfig(StrictConfigModel):
         for name in values:
             if "=" in name:
                 raise ValueError(
-                    "secrets.required must list variable names only, never inline 'KEY=value' secrets."
+                    "secrets.required must list variable names only, "
+                    "never inline 'KEY=value' secrets."
                 )
             if not ENV_VAR_NAME_RE.match(name):
                 raise ValueError(
-                    f"Invalid secret variable name {name!r}: expected uppercase identifier (e.g. DJANGO_SECRET_KEY)."
+                    f"Invalid secret variable name {name!r}: "
+                    "expected uppercase identifier (e.g. DJANGO_SECRET_KEY)."
                 )
             if name in seen:
                 raise ValueError(f"Duplicate secret reference: {name!r}")
