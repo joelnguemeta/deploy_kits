@@ -1,0 +1,69 @@
+---
+- name: Verify Ubuntu 24.04 shared base stack
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Verify nginx and postgresql services are running and enabled
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.services["nginx.service"].state == "running"
+          - ansible_facts.services["nginx.service"].status == "enabled"
+          - ansible_facts.services["postgresql.service"].state == "running"
+          - ansible_facts.services["postgresql.service"].status == "enabled"
+
+    - name: Stat /opt/apps directory
+      ansible.builtin.stat:
+        path: /opt/apps
+      register: apps_root_stat
+
+    - name: Stat /run/deploykit directory
+      ansible.builtin.stat:
+        path: /run/deploykit
+      register: runtime_dir_stat
+
+    - name: Stat disabled default Nginx site
+      ansible.builtin.stat:
+        path: /etc/nginx/sites-enabled/default
+      register: nginx_default_stat
+
+    - name: Stat enabled catch-all reject Nginx site
+      ansible.builtin.stat:
+        path: /etc/nginx/sites-enabled/000-default-reject.conf
+      register: nginx_reject_stat
+
+    - name: Verify required directories and Nginx virtual host state
+      ansible.builtin.assert:
+        that:
+          - apps_root_stat.stat.exists
+          - apps_root_stat.stat.isdir
+          - apps_root_stat.stat.mode == "0755"
+          - runtime_dir_stat.stat.exists
+          - runtime_dir_stat.stat.isdir
+          - not nginx_default_stat.stat.exists
+          - nginx_reject_stat.stat.exists
+
+    - name: Validate Nginx configuration syntax
+      ansible.builtin.command:
+        cmd: nginx -t
+      changed_when: false
+
+    - name: Verify PostgreSQL listens on localhost
+      ansible.builtin.command:
+        cmd: su - postgres -c "psql -tAc \"SHOW listen_addresses;\""
+      register: pg_listen
+      changed_when: false
+
+    - name: Assert PostgreSQL listen_addresses is localhost
+      ansible.builtin.assert:
+        that:
+          - pg_listen.stdout | trim == "localhost"
+
+    - name: Verify Python 3 venv module is available
+      ansible.builtin.command:
+        cmd: python3 -m venv --help
+      changed_when: false

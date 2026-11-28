@@ -1,0 +1,67 @@
+name: CI · Ansible
+
+on:
+  pull_request:
+    paths:
+      - "src/deploykit/ansible/**"
+      - "molecule/**"
+      - ".ansible-lint"
+      - ".github/workflows/ci-ansible.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+  push:
+    branches:
+      - main
+    paths:
+      - "src/deploykit/ansible/**"
+      - "molecule/**"
+      - ".ansible-lint"
+      - ".github/workflows/ci-ansible.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-ansible-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ansible-lint:
+    name: Ansible lint
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Ansible tooling (locked)
+        run: uv sync --locked --group ansible
+
+      - name: Run ansible-lint on bundled playbooks and roles
+        env:
+          ANSIBLE_ROLES_PATH: src/deploykit/ansible/roles
+        run: uv run --no-sync ansible-lint src/deploykit/ansible
+
+  molecule:
+    name: Molecule Ubuntu 24.04 (converge + idempotence + verify)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Ansible & Molecule tooling (locked)
+        run: uv sync --locked --group ansible
+
+      - name: Run Molecule scenario on Ubuntu 24.04
+        run: uv run --no-sync molecule test

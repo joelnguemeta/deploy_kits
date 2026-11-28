@@ -1,0 +1,17 @@
+---
+profile: production
+
+exclude_paths:
+  - .venv/
+  - .git/
+  - .github/
+  - dist/
+  - build/
+  - molecule/
+
+kinds:
+  - playbook: "src/deploykit/ansible/playbooks/*.yml"
+  - tasks: "src/deploykit/ansible/roles/*/tasks/*.yml"
+  - handlers: "src/deploykit/ansible/roles/*/handlers/*.yml"
+  - vars: "src/deploykit/ansible/roles/*/defaults/*.yml"
+  - meta: "src/deploykit/ansible/roles/*/meta/*.yml"
