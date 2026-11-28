@@ -1,16 +1,19 @@
-"""Release archive packaging, manifest, and integrity utilities (issues #11, #12)."""
+"""Release archive packaging, manifest, verification, and safe extraction (issues #11-#13)."""
 
 from __future__ import annotations
 
 import fnmatch
 import hashlib
+import hmac
 import io
 import json
 import os
 import posixpath
 import re
+import shutil
 import stat
 import tarfile
+import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +26,12 @@ from deploykit.config import APP_NAME_RE
 MANIFEST_FILENAME = "manifest.json"
 RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$")
 REVISION_RE = re.compile(r"^[a-f0-9]{7,40}$")
+SHA256_RE = re.compile(r"^[a-f0-9]{64}$")
+
+MAX_ARCHIVE_FILES = 50_000
+MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024  # 512 MiB
+MAX_SINGLE_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
+SPECIAL_MODE_BITS = stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX
 
 EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -115,6 +124,17 @@ class PackageResult:
     manifest: ReleaseManifest
 
 
+@dataclass(frozen=True)
+class ValidatedArchive:
+    """Summary returned after full pre-extraction verification of a release archive."""
+
+    archive_path: Path
+    sha256: str
+    manifest: ReleaseManifest
+    member_count: int
+    total_uncompressed_bytes: int
+
+
 def compute_sha256(path: Path) -> str:
     """Compute the lowercase hexadecimal SHA-256 digest of ``path``."""
     digest = hashlib.sha256()
@@ -129,6 +149,28 @@ def is_excluded_file(filename: str) -> bool:
     if filename in ALLOWED_ENV_TEMPLATE_NAMES:
         return False
     return any(fnmatch.fnmatch(filename, pattern) for pattern in EXCLUDED_FILE_PATTERNS)
+
+
+def _normalize_member_path(raw_name: str) -> str:
+    """Validate and normalize a tar member path, rejecting traversal or absolute paths."""
+    if not raw_name or "\x00" in raw_name or "\\" in raw_name:
+        raise ArtifactError(f"Invalid archive member path: {raw_name!r}")
+    if raw_name.startswith("/"):
+        raise ArtifactError(f"Absolute path forbidden in archive: {raw_name!r}")
+
+    cleaned = raw_name[2:] if raw_name.startswith("./") else raw_name
+    cleaned = cleaned.rstrip("/")
+    if not cleaned:
+        raise ArtifactError(f"Empty root entry forbidden in archive: {raw_name!r}")
+
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ArtifactError(f"Path traversal forbidden in archive: {raw_name!r}")
+
+    normalized = posixpath.normpath(cleaned)
+    if normalized.startswith("/") or normalized == ".." or normalized.startswith("../"):
+        raise ArtifactError(f"Unsafe normalized path in archive: {raw_name!r}")
+    return normalized
 
 
 def _add_directory_tree(tf: tarfile.TarFile, source_dir: Path, *, arc_prefix: str) -> int:
@@ -240,3 +282,171 @@ def package_release(
 
     sha256 = compute_sha256(output_path)
     return PackageResult(archive_path=output_path, sha256=sha256, manifest=manifest)
+
+
+def verify_archive(
+    archive_path: Path,
+    expected_sha256: str,
+    *,
+    expected_app_name: str | None = None,
+    expected_release_id: str | None = None,
+) -> ValidatedArchive:
+    """Validate digest, member types, paths, bounds, and manifest without writing anything."""
+    normalized_expected_sha = expected_sha256.lower().strip()
+    if not SHA256_RE.match(normalized_expected_sha):
+        raise ArtifactError("expected_sha256 must be a 64-character lowercase hex digest.")
+
+    if not archive_path.is_file():
+        raise ArtifactError(f"Archive file not found: {archive_path}")
+
+    actual_sha = compute_sha256(archive_path)
+    if not hmac.compare_digest(actual_sha, normalized_expected_sha):
+        raise ArtifactError(
+            f"SHA-256 mismatch for {archive_path.name}: "
+            f"expected={normalized_expected_sha}, actual={actual_sha}."
+        )
+
+    seen_paths: set[str] = set()
+    member_count = 0
+    total_bytes = 0
+    manifest_bytes: bytes | None = None
+    has_backend_file = False
+    has_frontend_index = False
+
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            for member in tf:
+                member_count += 1
+                if member_count > MAX_ARCHIVE_FILES:
+                    raise ArtifactError(
+                        f"Archive exceeds maximum member limit ({MAX_ARCHIVE_FILES})."
+                    )
+
+                if not (member.isreg() or member.isdir()):
+                    raise ArtifactError(
+                        f"Forbidden member type for {member.name!r}: "
+                        "only regular files and directories are allowed."
+                    )
+
+                if member.mode & SPECIAL_MODE_BITS:
+                    raise ArtifactError(
+                        f"Special permission bits (setuid/setgid/sticky) forbidden on "
+                        f"{member.name!r}."
+                    )
+
+                norm_path = _normalize_member_path(member.name)
+                if norm_path in seen_paths:
+                    raise ArtifactError(
+                        f"Duplicate member path forbidden in archive: {norm_path!r}"
+                    )
+                seen_paths.add(norm_path)
+
+                if member.isreg():
+                    if member.size < 0 or member.size > MAX_SINGLE_FILE_BYTES:
+                        raise ArtifactError(
+                            f"File size out of bounds for {norm_path!r} ({member.size} bytes)."
+                        )
+                    total_bytes += member.size
+                    if total_bytes > MAX_UNCOMPRESSED_BYTES:
+                        raise ArtifactError(
+                            f"Archive exceeds maximum uncompressed size ({MAX_UNCOMPRESSED_BYTES})."
+                        )
+
+                    extracted = tf.extractfile(member)
+                    if extracted is None:
+                        raise ArtifactError(f"Could not read regular member {norm_path!r}.")
+
+                    if norm_path == MANIFEST_FILENAME:
+                        manifest_bytes = extracted.read()
+                        if len(manifest_bytes) != member.size:
+                            raise ArtifactError("Truncated archive while reading manifest.json.")
+                    else:
+                        bytes_read = 0
+                        while chunk := extracted.read(65536):
+                            bytes_read += len(chunk)
+                        if bytes_read != member.size:
+                            raise ArtifactError(
+                                f"Truncated archive member {norm_path!r} "
+                                f"({bytes_read}/{member.size} bytes)."
+                            )
+
+                    if norm_path.startswith("backend/"):
+                        has_backend_file = True
+                    if norm_path == "frontend_dist/index.html":
+                        has_frontend_index = True
+    except ArtifactError:
+        raise
+    except (tarfile.TarError, EOFError, zlib.error, OSError) as exc:
+        raise ArtifactError(f"Corrupted or unreadable tar.gz archive: {exc}") from exc
+
+    if manifest_bytes is None:
+        raise ArtifactError(f"Required {MANIFEST_FILENAME!r} missing from archive root.")
+    if not has_backend_file:
+        raise ArtifactError("Archive is missing regular files under 'backend/'.")
+    if not has_frontend_index:
+        raise ArtifactError("Archive is missing 'frontend_dist/index.html'.")
+
+    try:
+        manifest_data = json.loads(manifest_bytes.decode("utf-8"))
+        manifest = ReleaseManifest.model_validate(manifest_data)
+    except Exception as exc:
+        raise ArtifactError(f"Invalid {MANIFEST_FILENAME}: {exc}") from exc
+
+    if expected_app_name is not None and manifest.app_name != expected_app_name:
+        raise ArtifactError(
+            f"Archive app_name {manifest.app_name!r} does not match expected {expected_app_name!r}."
+        )
+    if expected_release_id is not None and manifest.release_id != expected_release_id:
+        raise ArtifactError(
+            f"Archive release_id {manifest.release_id!r} does not match expected "
+            f"{expected_release_id!r}."
+        )
+
+    return ValidatedArchive(
+        archive_path=archive_path,
+        sha256=actual_sha,
+        manifest=manifest,
+        member_count=member_count,
+        total_uncompressed_bytes=total_bytes,
+    )
+
+
+def extract_verified_archive(
+    archive_path: Path,
+    destination_dir: Path,
+    *,
+    expected_sha256: str,
+    expected_app_name: str | None = None,
+    expected_release_id: str | None = None,
+) -> ValidatedArchive:
+    """Verify ``archive_path`` completely first, then extract it safely into ``destination_dir``."""
+    validated = verify_archive(
+        archive_path,
+        expected_sha256,
+        expected_app_name=expected_app_name,
+        expected_release_id=expected_release_id,
+    )
+
+    destination_dir.mkdir(parents=True, exist_ok=True)
+    resolved_dest = destination_dir.resolve()
+
+    with tarfile.open(archive_path, mode="r:gz") as tf:
+        for member in tf:
+            rel_path = _normalize_member_path(member.name)
+            target_path = (resolved_dest / rel_path).resolve()
+            if target_path != resolved_dest and resolved_dest not in target_path.parents:
+                raise ArtifactError(f"Archive entry escapes destination directory: {member.name!r}")
+
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+            elif member.isreg():
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise ArtifactError(f"Could not extract regular member {rel_path!r}.")
+                with target_path.open("wb") as dst:
+                    shutil.copyfileobj(extracted, dst)
+                safe_mode = 0o755 if (member.mode & stat.S_IXUSR) else 0o644
+                target_path.chmod(safe_mode)
+
+    return validated

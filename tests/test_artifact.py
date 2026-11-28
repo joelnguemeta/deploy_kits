@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import tarfile
 from pathlib import Path
@@ -14,7 +15,10 @@ from deploykit.artifact import (
     MANIFEST_FILENAME,
     ArtifactError,
     ReleaseManifest,
+    compute_sha256,
+    extract_verified_archive,
     package_release,
+    verify_archive,
 )
 from deploykit.cli import app
 
@@ -272,3 +276,171 @@ def test_cli_package_emits_matching_sha256_and_manifest_in_text_and_json(tmp_pat
     assert bad.exit_code != 0
     assert "index.html" in bad.output
     assert not bad_archive.exists()
+
+
+def _write_synthetic_archive(
+    archive_path: Path,
+    extra_entries: list[tuple[tarfile.TarInfo, bytes | None]],
+    *,
+    include_base_valid_entries: bool = True,
+) -> str:
+    manifest_bytes = json.dumps(
+        {
+            "schema_version": 1,
+            "app_name": "app_alpha",
+            "release_id": "20261128-synth",
+            "backend_revision": BACKEND_REV,
+            "frontend_revision": FRONTEND_REV,
+            "packaged_at": "2026-11-28T12:00:00Z",
+        }
+    ).encode("utf-8")
+
+    with tarfile.open(archive_path, mode="w:gz") as tf:
+        if include_base_valid_entries:
+            m_info = tarfile.TarInfo(name=MANIFEST_FILENAME)
+            m_info.size = len(manifest_bytes)
+            m_info.mode = 0o644
+            tf.addfile(m_info, io.BytesIO(manifest_bytes))
+
+            b_info = tarfile.TarInfo(name="backend/manage.py")
+            b_data = b"print('ok')\n"
+            b_info.size = len(b_data)
+            b_info.mode = 0o644
+            tf.addfile(b_info, io.BytesIO(b_data))
+
+            f_info = tarfile.TarInfo(name="frontend_dist/index.html")
+            f_data = b"<html></html>"
+            f_info.size = len(f_data)
+            f_info.mode = 0o644
+            tf.addfile(f_info, io.BytesIO(f_data))
+
+        for info, payload in extra_entries:
+            if payload is None:
+                tf.addfile(info)
+            else:
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+
+    return compute_sha256(archive_path)
+
+
+def test_verify_and_extract_accepts_reference_archive(tmp_path: Path) -> None:
+    backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
+    archive_path = tmp_path / "reference.tar.gz"
+    packaged = package_release(
+        app_name="app_alpha",
+        release_id="20261128-ref",
+        backend_revision=BACKEND_REV,
+        frontend_revision=FRONTEND_REV,
+        backend_dir=backend_dir,
+        frontend_dir=frontend_dir,
+        output_path=archive_path,
+    )
+
+    dest = tmp_path / "extracted"
+    validated = extract_verified_archive(
+        archive_path,
+        dest,
+        expected_sha256=packaged.sha256,
+        expected_app_name="app_alpha",
+        expected_release_id="20261128-ref",
+    )
+
+    assert validated.sha256 == packaged.sha256
+    assert validated.manifest.release_id == "20261128-ref"
+    assert (dest / "manifest.json").is_file()
+    assert (dest / "backend" / "manage.py").is_file()
+    assert (dest / "frontend_dist" / "index.html").is_file()
+
+
+def test_extract_rejects_tampered_archive_without_creating_files(tmp_path: Path) -> None:
+    backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
+    archive_path = tmp_path / "tampered.tar.gz"
+    packaged = package_release(
+        app_name="app_alpha",
+        release_id="20261128-tamper",
+        backend_revision=BACKEND_REV,
+        frontend_revision=FRONTEND_REV,
+        backend_dir=backend_dir,
+        frontend_dir=frontend_dir,
+        output_path=archive_path,
+    )
+
+    # Corrupt one byte of the archive after computing the expected SHA-256.
+    raw = bytearray(archive_path.read_bytes())
+    raw[-1] ^= 0xFF
+    archive_path.write_bytes(bytes(raw))
+
+    dest = tmp_path / "target_empty"
+    dest.mkdir()
+    with pytest.raises(ArtifactError, match="SHA-256 mismatch"):
+        extract_verified_archive(archive_path, dest, expected_sha256=packaged.sha256)
+
+    assert list(dest.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "error_pattern"),
+    [
+        ("../escape.txt", "Path traversal"),
+        ("backend/../../escape.txt", "Path traversal"),
+        ("/etc/passwd", "Absolute path"),
+    ],
+)
+def test_extract_rejects_escaping_paths_without_creating_files(
+    tmp_path: Path,
+    bad_path: str,
+    error_pattern: str,
+) -> None:
+    archive_path = tmp_path / "traversal.tar.gz"
+    bad_info = tarfile.TarInfo(name=bad_path)
+    bad_info.mode = 0o644
+    sha256 = _write_synthetic_archive(archive_path, [(bad_info, b"pwned")])
+
+    dest = tmp_path / "target_clean"
+    dest.mkdir()
+    with pytest.raises(ArtifactError, match=error_pattern):
+        extract_verified_archive(archive_path, dest, expected_sha256=sha256)
+
+    assert list(dest.iterdir()) == []
+    assert not (tmp_path / "escape.txt").exists()
+
+
+def test_extract_rejects_symlink_and_special_bits_without_creating_files(tmp_path: Path) -> None:
+    symlink_archive = tmp_path / "symlink.tar.gz"
+    link_info = tarfile.TarInfo(name="backend/link")
+    link_info.type = tarfile.SYMTYPE
+    link_info.linkname = "/etc/passwd"
+    link_sha = _write_synthetic_archive(symlink_archive, [(link_info, None)])
+
+    dest = tmp_path / "target_symlink"
+    dest.mkdir()
+    with pytest.raises(ArtifactError, match="Forbidden member type"):
+        extract_verified_archive(symlink_archive, dest, expected_sha256=link_sha)
+    assert list(dest.iterdir()) == []
+
+    setuid_archive = tmp_path / "setuid.tar.gz"
+    suid_info = tarfile.TarInfo(name="backend/suid_bin")
+    suid_info.mode = 0o4755
+    suid_sha = _write_synthetic_archive(setuid_archive, [(suid_info, b"bin")])
+
+    dest_suid = tmp_path / "target_suid"
+    dest_suid.mkdir()
+    with pytest.raises(ArtifactError, match="Special permission bits"):
+        extract_verified_archive(setuid_archive, dest_suid, expected_sha256=suid_sha)
+    assert list(dest_suid.iterdir()) == []
+
+
+def test_verify_rejects_duplicate_paths_and_app_mismatch(tmp_path: Path) -> None:
+    dup_archive = tmp_path / "dup.tar.gz"
+    dup_info = tarfile.TarInfo(name="backend/manage.py")
+    dup_info.mode = 0o644
+    dup_sha = _write_synthetic_archive(dup_archive, [(dup_info, b"override")])
+
+    with pytest.raises(ArtifactError, match="Duplicate member path"):
+        verify_archive(dup_archive, dup_sha)
+
+    valid_archive = tmp_path / "valid.tar.gz"
+    valid_sha = _write_synthetic_archive(valid_archive, [])
+    with pytest.raises(ArtifactError, match="does not match expected"):
+        verify_archive(valid_archive, valid_sha, expected_app_name="app_beta")
