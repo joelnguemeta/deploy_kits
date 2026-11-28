@@ -105,3 +105,22 @@ def test_prepare_release_playbook_is_discoverable_and_uses_release_prepare() -> 
     assert play["become"] is True
     role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
     assert role_names == ["release_prepare", "release_venv", "release_static", "release_migrate"]
+
+
+def test_activate_release_playbook_only_activates_release() -> None:
+    playbook = get_playbook("activate_release.yml")
+    content = yaml.safe_load(playbook.read_text(encoding="utf-8"))
+
+    assert len(content) == 1
+    play = content[0]
+    assert play["become"] is True
+    role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
+    assert role_names == ["release_activate"]
+
+
+def test_release_activate_switches_symlink_atomically_and_restarts_only_app_service() -> None:
+    tasks = ansible_root().joinpath("roles", "release_activate", "tasks", "main.yml")
+    text = tasks.read_text(encoding="utf-8")
+    assert "- mv\n          - -T" in text
+    assert 'name: "{{ release_activate_service }}"' in text
+    assert "previous_target" in text
