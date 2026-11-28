@@ -1,0 +1,29 @@
+# Minimal example configuration for DeployKit (no real secrets).
+schema_version: 1
+
+app:
+  name: app_alpha
+  domain: alpha.example.test
+
+ssh:
+  host: 192.0.2.10
+  port: 22
+  user: deploy
+
+backend:
+  path: backend
+  wsgi_module: config.wsgi:application
+  settings_module: config.settings.prod
+  python_version: "3.12"
+  healthcheck_path: /healthz/
+  workers: 2
+
+frontend:
+  build_path: frontend/dist
+
+secrets:
+  # Names of required environment variables stored outside Git (on the VPS or CI).
+  required:
+    - DJANGO_SECRET_KEY
+    - DATABASE_URL
+
