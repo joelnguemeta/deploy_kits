@@ -980,9 +980,13 @@
           content: "console.log('alpha-bundle');\n"
         - dest: /opt/apps/app_alpha/releases/r1/staticfiles/style.css
           content: "body { color: green; }\n"
-        - dest: /opt/apps/app_alpha/shared/media/sample.txt
-          content: "alpha-media-payload\n"
-          owner: app_alpha
+
+    - name: Create uploaded media file as app_alpha inside shared/media (inherits default Nginx ACL)
+      ansible.builtin.shell:
+        cmd: echo alpha-media-payload > /opt/apps/app_alpha/shared/media/sample.txt
+      become: true
+      become_user: app_alpha
+      changed_when: true
 
     - name: Grant Nginx traverse and read ACLs on app_alpha r1 frontend_dist and staticfiles
       ansible.posix.acl:
@@ -1074,3 +1078,4 @@
           - nginx_probes.healthz_beta.status == 200
           - (nginx_probes.healthz_beta.body | from_json).app == "beta"
           - nginx_probes.unknown_host.status == 0
+        fail_msg: "Nginx probes: {{ nginx_probes | to_json }}"
