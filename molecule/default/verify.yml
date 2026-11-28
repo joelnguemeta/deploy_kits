@@ -600,3 +600,165 @@
           - "'23.0.0' in beta_v2_exec.stdout"
           - beta_venv_tamper.rc != 0
           - www_venv_exec.rc != 0
+
+    # --- Issue #20: Per-release Django collectstatic separated from persistent media ---
+    - name: Write a persistent media file for app_beta before collectstatic
+      ansible.builtin.command:
+        cmd: su -s /bin/sh app_beta -c "printf 'beta-media-untouched' > /opt/apps/app_beta/shared/media/keep.txt"
+      changed_when: false
+
+    - name: Build three release archives (s1 red, s2 blue, s_bad failing collectstatic) on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue20")
+            out.mkdir(parents=True, exist_ok=True)
+            manage_ok = (
+                "import os, pathlib, shutil, sys\n"
+                "assert 'collectstatic' in sys.argv\n"
+                "assert os.environ.get('APP_MARKER') == 'beta', 'shared .env not loaded'\n"
+                "static_root = pathlib.Path(os.environ['DEPLOYKIT_STATIC_ROOT'])\n"
+                "if '--clear' in sys.argv and static_root.exists():\n"
+                "    for child in static_root.iterdir():\n"
+                "        shutil.rmtree(child) if child.is_dir() else child.unlink()\n"
+                "static_root.mkdir(parents=True, exist_ok=True)\n"
+                "src = pathlib.Path(__file__).resolve().parent / 'static_src' / 'app.css'\n"
+                "shutil.copy2(src, static_root / 'app.css')\n"
+            )
+            manage_bad = (
+                "import sys\n"
+                "print('Simulated collectstatic failure', file=sys.stderr)\n"
+                "sys.exit(1)\n"
+            )
+            def make_static_release(release_id, css_body, failing=False):
+                p = out / f"beta-{release_id}.tar.gz"
+                manifest = json.dumps({
+                    "schema_version": 1,
+                    "app_name": "app_beta",
+                    "release_id": release_id,
+                    "backend_revision": "ccccccc",
+                    "frontend_revision": "ddddddd",
+                    "packaged_at": "2026-11-28T12:00:00Z",
+                }).encode("utf-8")
+                with tarfile.open(p, "w:gz") as tf:
+                    for arc, data in [
+                        ("manifest.json", manifest),
+                        ("backend/requirements.txt", b"\n"),
+                        ("backend/manage.py", (manage_bad if failing else manage_ok).encode("utf-8")),
+                        ("backend/static_src/app.css", css_body.encode("utf-8")),
+                        ("frontend_dist/index.html", f"<html>{release_id}</html>".encode("utf-8")),
+                    ]:
+                        info = tarfile.TarInfo(name=arc)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                return {"path": str(p), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
+            print(json.dumps({
+                "s1": make_static_release("s1", "body { color: red; }\n"),
+                "s2": make_static_release("s2", "body { color: blue; }\n"),
+                "s_bad": make_static_release("s_bad", "body { color: green; }\n", failing=True),
+            }))
+      register: issue20_archives_raw
+      changed_when: false
+
+    - name: Parse issue #20 archive metadata
+      ansible.builtin.set_fact:
+        issue20_archives: "{{ issue20_archives_raw.stdout | from_json }}"
+
+    - name: Prepare and collectstatic for release s1 (red)
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: s1
+        release_prepare_archive_src: "{{ issue20_archives.s1.path }}"
+        release_prepare_archive_sha256: "{{ issue20_archives.s1.sha }}"
+        release_venv_app_name: app_beta
+        release_venv_release_id: s1
+        release_static_app_name: app_beta
+        release_static_release_id: s1
+      loop:
+        - release_prepare
+        - release_venv
+        - release_static
+
+    - name: Prepare and collectstatic for release s2 (blue)
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: s2
+        release_prepare_archive_src: "{{ issue20_archives.s2.path }}"
+        release_prepare_archive_sha256: "{{ issue20_archives.s2.sha }}"
+        release_venv_app_name: app_beta
+        release_venv_release_id: s2
+        release_static_app_name: app_beta
+        release_static_release_id: s2
+      loop:
+        - release_prepare
+        - release_venv
+        - release_static
+
+    - name: Verify www-data reads distinct staticfiles for s1 and s2
+      ansible.builtin.command:
+        cmd: "su -s /bin/sh www-data -c 'cat /opt/apps/app_beta/releases/{{ item }}/staticfiles/app.css'"
+      register: www_read_static
+      changed_when: false
+      loop:
+        - s1
+        - s2
+
+    - name: Simulate failing collectstatic on s_bad without moving current
+      block:
+        - name: Prepare and run failing collectstatic on s_bad
+          ansible.builtin.include_role:
+            name: "{{ item }}"
+          vars:
+            release_prepare_app_name: app_beta
+            release_prepare_release_id: s_bad
+            release_prepare_archive_src: "{{ issue20_archives.s_bad.path }}"
+            release_prepare_archive_sha256: "{{ issue20_archives.s_bad.sha }}"
+            release_venv_app_name: app_beta
+            release_venv_release_id: s_bad
+            release_static_app_name: app_beta
+            release_static_release_id: s_bad
+          loop:
+            - release_prepare
+            - release_venv
+            - release_static
+
+        - name: Fail if broken collectstatic unexpectedly succeeded
+          ansible.builtin.fail:
+            msg: "Failing collectstatic on s_bad should have failed."
+      rescue:
+        - name: Record expected collectstatic failure on s_bad
+          ansible.builtin.set_fact:
+            issue20_bad_static_failed: true
+
+    - name: Check current symlink and media persistence after collectstatic tests
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      register: issue20_post_stats
+      loop:
+        - /opt/apps/app_beta/current
+        - /opt/apps/app_beta/releases/s_bad/.staticfiles.ready
+
+    - name: Read app_beta persistent media file after collectstatic
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/shared/media/keep.txt
+      register: beta_media_after_static
+
+    - name: Assert per-release staticfiles isolation, media separation, and current preserved on failure
+      ansible.builtin.assert:
+        that:
+          - "'color: red;' in www_read_static.results[0].stdout"
+          - "'color: blue;' in www_read_static.results[1].stdout"
+          - (beta_media_after_static.content | b64decode) == "beta-media-untouched"
+          - issue20_bad_static_failed | default(false) | bool
+          - not issue20_post_stats.results[1].stat.exists
+          - issue20_post_stats.results[0].stat.lnk_source == "/opt/apps/app_beta/releases/r1"

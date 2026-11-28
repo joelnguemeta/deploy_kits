@@ -34,6 +34,9 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/release_venv/defaults/main.yml",
     "roles/release_venv/meta/main.yml",
     "roles/release_venv/tasks/main.yml",
+    "roles/release_static/defaults/main.yml",
+    "roles/release_static/meta/main.yml",
+    "roles/release_static/tasks/main.yml",
 )
 
 
