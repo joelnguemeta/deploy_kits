@@ -20,7 +20,9 @@
     owner: root
     group: root
     mode: "0644"
-    content: "d {{ base_runtime_dir }} 0755 root root -\n"
+    content: |
+      d {{ base_runtime_dir }} 0755 root root -
+      d {{ base_runtime_dir }}/locks 0750 root root -
   notify: Apply systemd-tmpfiles
 
 - name: Ensure DeployKit runtime directory exists
@@ -30,6 +32,14 @@
     owner: root
     group: root
     mode: "0755"
+
+- name: Ensure DeployKit runtime locks directory exists
+  ansible.builtin.file:
+    path: "{{ base_runtime_dir }}/locks"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
 
 - name: Remove default Ubuntu Nginx virtual host
   ansible.builtin.file:

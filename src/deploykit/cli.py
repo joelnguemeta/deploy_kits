@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Annotated
 
@@ -12,6 +13,15 @@ from pydantic import ValidationError
 
 from deploykit.artifact import ArtifactError, package_release
 from deploykit.config import load_config
+from deploykit.locking import (
+    LOCK_CONTENTION_EXIT_CODE,
+    LocalLockTarget,
+    LockContentionError,
+    LockError,
+    LockTarget,
+    SshLockTarget,
+    acquire_app_lock,
+)
 
 app = typer.Typer(
     name="deploykit",
@@ -170,3 +180,84 @@ def package(
         typer.echo(f"Backend revision: {result.manifest.backend_revision}")
         typer.echo(f"Frontend revision: {result.manifest.frontend_revision}")
         typer.echo(f"SHA-256: {result.sha256}")
+
+
+@app.command(
+    context_settings={"allow_extra_args": True, "ignore_unknown_options": False},
+)
+def lock(
+    command: Annotated[
+        list[str],
+        typer.Argument(help="Mutating command to execute while holding the application lock."),
+    ],
+    config_file: Annotated[
+        Path,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to the deploykit.yml configuration file.",
+        ),
+    ] = Path("deploykit.yml"),
+    operation: Annotated[
+        str,
+        typer.Option(
+            "--operation",
+            help="Operation label recorded in lock metadata (e.g. deploy, rollback).",
+        ),
+    ] = "deploy",
+    wait_timeout: Annotated[
+        float,
+        typer.Option(
+            "--wait-timeout",
+            min=0.0,
+            help="Seconds to wait for the application lock before failing (default: 0, fail fast).",
+        ),
+    ] = 0.0,
+    local_lock_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-lock-dir",
+            help="Acquire lock on a local directory instead of over SSH (for on-host/test runs).",
+        ),
+    ] = None,
+) -> None:
+    """Acquire the exclusive per-application lock before running a mutating operation."""
+    if not command:
+        typer.echo("A command to execute under lock is required.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        config = load_config(config_file)
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        yaml.YAMLError,
+        TypeError,
+        ValidationError,
+    ) as exc:
+        typer.echo(f"Invalid configuration: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    target: LockTarget = (
+        LocalLockTarget(lock_dir=local_lock_dir)
+        if local_lock_dir is not None
+        else SshLockTarget(ssh=config.ssh)
+    )
+
+    try:
+        with acquire_app_lock(
+            app_name=config.app.name,
+            target=target,
+            operation=operation,
+            wait_timeout=wait_timeout,
+        ):
+            completed = subprocess.run(command, check=False)
+    except LockContentionError as exc:
+        typer.echo(f"Lock contention: {exc}", err=True)
+        raise typer.Exit(code=LOCK_CONTENTION_EXIT_CODE) from None
+    except LockError as exc:
+        typer.echo(f"Lock error: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+    if completed.returncode != 0:
+        raise typer.Exit(code=completed.returncode)
