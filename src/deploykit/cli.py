@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import typer
 import yaml
@@ -21,6 +21,7 @@ from deploykit.locking import (
     LockTarget,
     SshLockTarget,
     acquire_app_lock,
+    acquire_vps_lock,
 )
 
 app = typer.Typer(
@@ -202,9 +203,16 @@ def lock(
         str,
         typer.Option(
             "--operation",
-            help="Operation label recorded in lock metadata (e.g. deploy, rollback).",
+            help="Operation label recorded in lock metadata (e.g. deploy, rollback, provision).",
         ),
     ] = "deploy",
+    scope: Annotated[
+        Literal["app", "vps"],
+        typer.Option(
+            "--scope",
+            help="Lock scope: 'app' (shared VPS + exclusive app) or 'vps' (exclusive VPS).",
+        ),
+    ] = "app",
     wait_timeout: Annotated[
         float,
         typer.Option(
@@ -245,12 +253,22 @@ def lock(
     )
 
     try:
-        with acquire_app_lock(
-            app_name=config.app.name,
-            target=target,
-            operation=operation,
-            wait_timeout=wait_timeout,
-        ):
+        lock_ctx = (
+            acquire_vps_lock(
+                target=target,
+                operation=operation,
+                app_name=config.app.name,
+                wait_timeout=wait_timeout,
+            )
+            if scope == "vps"
+            else acquire_app_lock(
+                app_name=config.app.name,
+                target=target,
+                operation=operation,
+                wait_timeout=wait_timeout,
+            )
+        )
+        with lock_ctx:
             completed = subprocess.run(command, check=False)
     except LockContentionError as exc:
         typer.echo(f"Lock contention: {exc}", err=True)
