@@ -1,17 +1,27 @@
-"""Tests for assembling Django backend and compiled React frontend archives (issue #11)."""
+"""Tests for Django + React release packaging, manifest, and SHA-256 (issues #11, #12)."""
 
 from __future__ import annotations
 
+import hashlib
+import json
 import tarfile
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from deploykit.artifact import ArtifactError, package_release
+from deploykit.artifact import (
+    MANIFEST_FILENAME,
+    ArtifactError,
+    ReleaseManifest,
+    package_release,
+)
 from deploykit.cli import app
 
 runner = CliRunner()
+
+BACKEND_REV = "1111111aaaaaaa2222222bbbbbbb3333333ccccc"
+FRONTEND_REV = "9999999fffffff8888888eeeeeee7777777ddddd"
 
 
 def _create_separate_checkouts(tmp_path: Path) -> tuple[Path, Path]:
@@ -51,17 +61,22 @@ def test_package_from_two_separate_checkouts_excludes_secrets_and_dev_dirs(tmp_p
     out_archive = tmp_path / "out" / "release.tar.gz"
 
     result = package_release(
+        app_name="app_alpha",
+        release_id="20261128-r1",
+        backend_revision=BACKEND_REV,
+        frontend_revision=FRONTEND_REV,
         backend_dir=backend_dir,
         frontend_dir=frontend_dir,
         output_path=out_archive,
     )
 
-    assert result == out_archive
+    assert result.archive_path == out_archive
     assert out_archive.is_file()
 
     with tarfile.open(out_archive, "r:gz") as tf:
         members = set(tf.getnames())
 
+    assert MANIFEST_FILENAME in members
     assert "backend/manage.py" in members
     assert "backend/config/wsgi.py" in members
     assert "backend/requirements.txt" in members
@@ -83,6 +98,38 @@ def test_package_from_two_separate_checkouts_excludes_secrets_and_dev_dirs(tmp_p
         assert forbidden not in members
 
 
+def test_manifest_records_two_distinct_revisions_and_matches_independent_sha256(
+    tmp_path: Path,
+) -> None:
+    backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
+    out_archive = tmp_path / "app_alpha-20261128-r2.tar.gz"
+
+    result = package_release(
+        app_name="app_alpha",
+        release_id="20261128-r2",
+        backend_revision=BACKEND_REV,
+        frontend_revision=FRONTEND_REV,
+        backend_dir=backend_dir,
+        frontend_dir=frontend_dir,
+        output_path=out_archive,
+    )
+
+    independent_sha256 = hashlib.sha256(out_archive.read_bytes()).hexdigest()
+    assert result.sha256 == independent_sha256
+
+    with tarfile.open(out_archive, "r:gz") as tf:
+        extracted = tf.extractfile(MANIFEST_FILENAME)
+        assert extracted is not None
+        manifest_raw = json.loads(extracted.read().decode("utf-8"))
+
+    manifest = ReleaseManifest.model_validate(manifest_raw)
+    assert manifest.app_name == "app_alpha"
+    assert manifest.release_id == "20261128-r2"
+    assert manifest.backend_revision == BACKEND_REV
+    assert manifest.frontend_revision == FRONTEND_REV
+    assert manifest.backend_revision != manifest.frontend_revision
+
+
 def test_package_rejects_frontend_build_without_index_html(tmp_path: Path) -> None:
     backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
     (frontend_dir / "index.html").unlink()
@@ -90,6 +137,10 @@ def test_package_rejects_frontend_build_without_index_html(tmp_path: Path) -> No
 
     with pytest.raises(ArtifactError, match="index.html"):
         package_release(
+            app_name="app_alpha",
+            release_id="20261128-r1",
+            backend_revision=BACKEND_REV,
+            frontend_revision=FRONTEND_REV,
             backend_dir=backend_dir,
             frontend_dir=frontend_dir,
             output_path=out_archive,
@@ -105,6 +156,10 @@ def test_package_rejects_symlinks_in_sources(tmp_path: Path) -> None:
 
     with pytest.raises(ArtifactError, match="[Ss]ymlink"):
         package_release(
+            app_name="app_alpha",
+            release_id="20261128-r1",
+            backend_revision=BACKEND_REV,
+            frontend_revision=FRONTEND_REV,
             backend_dir=backend_dir,
             frontend_dir=frontend_dir,
             output_path=out_archive,
@@ -113,7 +168,25 @@ def test_package_rejects_symlinks_in_sources(tmp_path: Path) -> None:
     assert not out_archive.exists()
 
 
-def test_cli_package_command_succeeds_and_rejects_incomplete_frontend(tmp_path: Path) -> None:
+def test_package_rejects_invalid_revision_hash(tmp_path: Path) -> None:
+    backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
+    out_archive = tmp_path / "release.tar.gz"
+
+    with pytest.raises(ArtifactError, match="backend_revision"):
+        package_release(
+            app_name="app_alpha",
+            release_id="20261128-r1",
+            backend_revision="not-a-hex-sha",
+            frontend_revision=FRONTEND_REV,
+            backend_dir=backend_dir,
+            frontend_dir=frontend_dir,
+            output_path=out_archive,
+        )
+
+    assert not out_archive.exists()
+
+
+def test_cli_package_emits_matching_sha256_and_manifest_in_text_and_json(tmp_path: Path) -> None:
     backend_dir, frontend_dir = _create_separate_checkouts(tmp_path)
     out_archive = tmp_path / "cli_release.tar.gz"
 
@@ -121,23 +194,73 @@ def test_cli_package_command_succeeds_and_rejects_incomplete_frontend(tmp_path: 
         app,
         [
             "package",
+            "--app",
+            "app_alpha",
+            "--release-id",
+            "20261128-r3",
+            "--backend-rev",
+            BACKEND_REV,
+            "--frontend-rev",
+            FRONTEND_REV,
             "--backend-dir",
             str(backend_dir),
             "--frontend-dir",
             str(frontend_dir),
             "--output",
             str(out_archive),
+            "--json",
         ],
     )
     assert ok.exit_code == 0, ok.output
-    assert out_archive.is_file()
+    payload = json.loads(ok.stdout)
+    expected_sha = hashlib.sha256(out_archive.read_bytes()).hexdigest()
+    assert payload["sha256"] == expected_sha
+    assert payload["manifest"]["app_name"] == "app_alpha"
+    assert payload["manifest"]["release_id"] == "20261128-r3"
+    assert payload["manifest"]["backend_revision"] == BACKEND_REV
+    assert payload["manifest"]["frontend_revision"] == FRONTEND_REV
 
+    # Verify plain text output also prints the exact SHA-256.
+    text_archive = tmp_path / "cli_release_text.tar.gz"
+    ok_text = runner.invoke(
+        app,
+        [
+            "package",
+            "--app",
+            "app_alpha",
+            "--release-id",
+            "20261128-r4",
+            "--backend-rev",
+            BACKEND_REV,
+            "--frontend-rev",
+            FRONTEND_REV,
+            "--backend-dir",
+            str(backend_dir),
+            "--frontend-dir",
+            str(frontend_dir),
+            "--output",
+            str(text_archive),
+        ],
+    )
+    assert ok_text.exit_code == 0, ok_text.output
+    text_sha = hashlib.sha256(text_archive.read_bytes()).hexdigest()
+    assert f"SHA-256: {text_sha}" in ok_text.stdout
+
+    # Verify CLI rejects an incomplete frontend build.
     (frontend_dir / "index.html").unlink()
     bad_archive = tmp_path / "bad_release.tar.gz"
     bad = runner.invoke(
         app,
         [
             "package",
+            "--app",
+            "app_alpha",
+            "--release-id",
+            "20261128-r5",
+            "--backend-rev",
+            BACKEND_REV,
+            "--frontend-rev",
+            FRONTEND_REV,
             "--backend-dir",
             str(backend_dir),
             "--frontend-dir",
