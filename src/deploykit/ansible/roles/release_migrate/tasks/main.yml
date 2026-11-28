@@ -1,0 +1,250 @@
+---
+- name: Validate release migration parameters
+  ansible.builtin.assert:
+    that:
+      - release_migrate_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_migrate_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+    fail_msg: "Invalid release_migrate parameters (app_name or release_id)."
+
+- name: Compute release migration paths
+  ansible.builtin.set_fact:
+    release_migrate_backend_dir: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/releases/{{ release_migrate_release_id }}/backend
+    release_migrate_venv_python: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/releases/{{ release_migrate_release_id }}/.venv/bin/python
+    release_migrate_env_file: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/shared/.env
+    release_migrate_release_env_file: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/releases/{{ release_migrate_release_id }}/.deploykit-release.env
+    release_migrate_state_file: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/shared/state/migrations-{{ release_migrate_release_id }}.json
+    release_migrate_last_state_file: >-
+      {{ release_migrate_apps_root }}/{{ release_migrate_app_name }}/shared/state/last-migrations.json
+
+- name: Inspect Django migration plan for release
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      set -a
+      if [ -f "$DEPLOYKIT_SHARED_ENV" ]; then
+        . "$DEPLOYKIT_SHARED_ENV"
+      fi
+      if [ -f "$DEPLOYKIT_RELEASE_ENV" ]; then
+        . "$DEPLOYKIT_RELEASE_ENV"
+      fi
+      if [ -n "${DEPLOYKIT_SETTINGS_OVERRIDE:-}" ]; then
+        export DJANGO_SETTINGS_MODULE="$DEPLOYKIT_SETTINGS_OVERRIDE"
+      fi
+      set +a
+      exec "$DEPLOYKIT_VENV_PYTHON" "$DEPLOYKIT_BACKEND_DIR/manage.py" migrate --plan --noinput
+    chdir: "{{ release_migrate_backend_dir }}"
+  become: true
+  become_user: "{{ release_migrate_app_name }}"
+  environment:
+    DEPLOYKIT_SHARED_ENV: "{{ release_migrate_env_file }}"
+    DEPLOYKIT_RELEASE_ENV: "{{ release_migrate_release_env_file }}"
+    DEPLOYKIT_SETTINGS_OVERRIDE: "{{ release_migrate_settings_module }}"
+    DEPLOYKIT_VENV_PYTHON: "{{ release_migrate_venv_python }}"
+    DEPLOYKIT_BACKEND_DIR: "{{ release_migrate_backend_dir }}"
+  register: release_migrate_plan_cmd
+  changed_when: false
+
+- name: Check whether pending Django migrations exist
+  ansible.builtin.shell:
+    cmd: |
+      set -eu
+      set -a
+      if [ -f "$DEPLOYKIT_SHARED_ENV" ]; then
+        . "$DEPLOYKIT_SHARED_ENV"
+      fi
+      if [ -f "$DEPLOYKIT_RELEASE_ENV" ]; then
+        . "$DEPLOYKIT_RELEASE_ENV"
+      fi
+      if [ -n "${DEPLOYKIT_SETTINGS_OVERRIDE:-}" ]; then
+        export DJANGO_SETTINGS_MODULE="$DEPLOYKIT_SETTINGS_OVERRIDE"
+      fi
+      set +a
+      exec "$DEPLOYKIT_VENV_PYTHON" "$DEPLOYKIT_BACKEND_DIR/manage.py" migrate --check --noinput
+    chdir: "{{ release_migrate_backend_dir }}"
+  become: true
+  become_user: "{{ release_migrate_app_name }}"
+  environment:
+    DEPLOYKIT_SHARED_ENV: "{{ release_migrate_env_file }}"
+    DEPLOYKIT_RELEASE_ENV: "{{ release_migrate_release_env_file }}"
+    DEPLOYKIT_SETTINGS_OVERRIDE: "{{ release_migrate_settings_module }}"
+    DEPLOYKIT_VENV_PYTHON: "{{ release_migrate_venv_python }}"
+    DEPLOYKIT_BACKEND_DIR: "{{ release_migrate_backend_dir }}"
+  register: release_migrate_check_cmd
+  failed_when: false
+  changed_when: false
+
+- name: Set pending migrations flag
+  ansible.builtin.set_fact:
+    release_migrate_has_pending: "{{ release_migrate_check_cmd.rc != 0 }}"
+
+- name: Record no-op migration state when no migrations are pending
+  when: not (release_migrate_has_pending | bool)
+  block:
+    - name: Write release migration state (none)
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              "app_name": release_migrate_app_name,
+              "release_id": release_migrate_release_id,
+              "allow_migrations": release_migrate_allow_migrations | bool,
+              "status": "none",
+              "applied": false,
+              "schema_changed": false,
+              "pending_plan": release_migrate_plan_cmd.stdout | trim
+            } | to_nice_json
+          }}
+      loop:
+        - "{{ release_migrate_state_file }}"
+        - "{{ release_migrate_last_state_file }}"
+
+- name: Block deployment when pending migrations are not authorized
+  when:
+    - release_migrate_has_pending | bool
+    - not (release_migrate_allow_migrations | bool)
+  block:
+    - name: Write release migration state (blocked)
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              "app_name": release_migrate_app_name,
+              "release_id": release_migrate_release_id,
+              "allow_migrations": false,
+              "status": "blocked",
+              "applied": false,
+              "schema_changed": false,
+              "pending_plan": release_migrate_plan_cmd.stdout | trim
+            } | to_nice_json
+          }}
+      loop:
+        - "{{ release_migrate_state_file }}"
+        - "{{ release_migrate_last_state_file }}"
+
+    - name: Fail because pending migrations require explicit authorization
+      ansible.builtin.fail:
+        msg: >-
+          Pending Django migrations detected for '{{ release_migrate_app_name }}'
+          (release '{{ release_migrate_release_id }}'), but allow_migrations is false.
+          Plan: {{ release_migrate_plan_cmd.stdout | trim }}
+
+- name: Apply authorized Django migrations and record final state
+  when:
+    - release_migrate_has_pending | bool
+    - release_migrate_allow_migrations | bool
+  block:
+    - name: Record in-progress migration state before mutating database schema
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              "app_name": release_migrate_app_name,
+              "release_id": release_migrate_release_id,
+              "allow_migrations": true,
+              "status": "running",
+              "applied": false,
+              "schema_changed": true,
+              "pending_plan": release_migrate_plan_cmd.stdout | trim
+            } | to_nice_json
+          }}
+      loop:
+        - "{{ release_migrate_state_file }}"
+        - "{{ release_migrate_last_state_file }}"
+
+    - name: Execute manage.py migrate --noinput
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          set -a
+          if [ -f "$DEPLOYKIT_SHARED_ENV" ]; then
+            . "$DEPLOYKIT_SHARED_ENV"
+          fi
+          if [ -f "$DEPLOYKIT_RELEASE_ENV" ]; then
+            . "$DEPLOYKIT_RELEASE_ENV"
+          fi
+          if [ -n "${DEPLOYKIT_SETTINGS_OVERRIDE:-}" ]; then
+            export DJANGO_SETTINGS_MODULE="$DEPLOYKIT_SETTINGS_OVERRIDE"
+          fi
+          set +a
+          exec "$DEPLOYKIT_VENV_PYTHON" "$DEPLOYKIT_BACKEND_DIR/manage.py" migrate --noinput
+        chdir: "{{ release_migrate_backend_dir }}"
+      become: true
+      become_user: "{{ release_migrate_app_name }}"
+      environment:
+        DEPLOYKIT_SHARED_ENV: "{{ release_migrate_env_file }}"
+        DEPLOYKIT_RELEASE_ENV: "{{ release_migrate_release_env_file }}"
+        DEPLOYKIT_SETTINGS_OVERRIDE: "{{ release_migrate_settings_module }}"
+        DEPLOYKIT_VENV_PYTHON: "{{ release_migrate_venv_python }}"
+        DEPLOYKIT_BACKEND_DIR: "{{ release_migrate_backend_dir }}"
+      register: release_migrate_apply_cmd
+      changed_when: true
+
+    - name: Write release migration state (applied)
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              "app_name": release_migrate_app_name,
+              "release_id": release_migrate_release_id,
+              "allow_migrations": true,
+              "status": "applied",
+              "applied": true,
+              "schema_changed": true,
+              "pending_plan": release_migrate_plan_cmd.stdout | trim,
+              "apply_output": release_migrate_apply_cmd.stdout | trim
+            } | to_nice_json
+          }}
+      loop:
+        - "{{ release_migrate_state_file }}"
+        - "{{ release_migrate_last_state_file }}"
+  rescue:
+    - name: Write release migration state (failed with uncertain schema)
+      ansible.builtin.copy:
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: >-
+          {{
+            {
+              "app_name": release_migrate_app_name,
+              "release_id": release_migrate_release_id,
+              "allow_migrations": true,
+              "status": "failed",
+              "applied": false,
+              "schema_changed": true,
+              "pending_plan": release_migrate_plan_cmd.stdout | trim,
+              "error": release_migrate_apply_cmd.stderr | default('migration command failed') | trim
+            } | to_nice_json
+          }}
+      loop:
+        - "{{ release_migrate_state_file }}"
+        - "{{ release_migrate_last_state_file }}"
+
+    - name: Re-raise migration failure before activating release
+      ansible.builtin.fail:
+        msg: >-
+          Django migrations failed for '{{ release_migrate_app_name }}'
+          (release '{{ release_migrate_release_id }}'). current was not modified;
+          inspect {{ release_migrate_state_file }} before retrying or rolling back.

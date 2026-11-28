@@ -1,0 +1,6 @@
+---
+release_migrate_app_name: ""
+release_migrate_release_id: ""
+release_migrate_allow_migrations: false
+release_migrate_settings_module: ""
+release_migrate_apps_root: /opt/apps

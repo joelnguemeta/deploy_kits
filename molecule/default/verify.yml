@@ -762,3 +762,185 @@
           - issue20_bad_static_failed | default(false) | bool
           - not issue20_post_stats.results[1].stat.exists
           - issue20_post_stats.results[0].stat.lnk_source == "/opt/apps/app_beta/releases/r1"
+
+    # --- Issue #21: Controlled Django migrations before activation ---
+    - name: Build three migration test release archives (m_none, m_pending, m_error) on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue21")
+            out.mkdir(parents=True, exist_ok=True)
+            manage_tpl = """
+            import pathlib, sys
+            mode = {mode!r}
+            marker = pathlib.Path("/opt/apps/app_beta/shared/media/.migrated_m_pending")
+            args = sys.argv[1:]
+            assert args and args[0] == "migrate", f"unexpected args: {{args}}"
+            if "--plan" in args:
+                if mode == "none" or (mode == "pending" and marker.exists()):
+                    print("No planned migration operations.")
+                else:
+                    print("Planned operations:\\n  core.0001_initial")
+                sys.exit(0)
+            if "--check" in args:
+                if mode == "none" or (mode == "pending" and marker.exists()):
+                    sys.exit(0)
+                sys.exit(1)
+            if mode == "error":
+                print("Simulated migration SQL error", file=sys.stderr)
+                sys.exit(1)
+            if mode == "pending":
+                marker.write_text("applied\\n", encoding="utf-8")
+                print("Applying core.0001_initial... OK")
+            sys.exit(0)
+            """
+            def make_mig_release(release_id, mode):
+                p = out / f"beta-{release_id}.tar.gz"
+                manifest = json.dumps({
+                    "schema_version": 1,
+                    "app_name": "app_beta",
+                    "release_id": release_id,
+                    "backend_revision": "eeeeeee",
+                    "frontend_revision": "fffffff",
+                    "packaged_at": "2026-11-28T12:00:00Z",
+                }).encode("utf-8")
+                script = "\n".join(line[12:] if line.startswith("            ") else line for line in manage_tpl.format(mode=mode).splitlines()).lstrip()
+                with tarfile.open(p, "w:gz") as tf:
+                    for arc, data in [
+                        ("manifest.json", manifest),
+                        ("backend/requirements.txt", b"\n"),
+                        ("backend/manage.py", script.encode("utf-8")),
+                        ("frontend_dist/index.html", f"<html>{release_id}</html>".encode("utf-8")),
+                    ]:
+                        info = tarfile.TarInfo(name=arc)
+                        info.size = len(data)
+                        info.mode = 0o644
+                        tf.addfile(info, io.BytesIO(data))
+                return {"path": str(p), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}
+            print(json.dumps({
+                "m_none": make_mig_release("m_none", "none"),
+                "m_pending": make_mig_release("m_pending", "pending"),
+                "m_error": make_mig_release("m_error", "error"),
+            }))
+      register: issue21_archives_raw
+      changed_when: false
+
+    - name: Parse issue #21 archive metadata
+      ansible.builtin.set_fact:
+        issue21_archives: "{{ issue21_archives_raw.stdout | from_json }}"
+
+    - name: Prepare m_none, m_pending, and m_error releases with virtualenvs
+      ansible.builtin.include_role:
+        name: "{{ item.role }}"
+      vars:
+        release_prepare_app_name: app_beta
+        release_prepare_release_id: "{{ item.rid }}"
+        release_prepare_archive_src: "{{ issue21_archives[item.rid].path }}"
+        release_prepare_archive_sha256: "{{ issue21_archives[item.rid].sha }}"
+        release_venv_app_name: app_beta
+        release_venv_release_id: "{{ item.rid }}"
+      loop:
+        - { rid: m_none, role: release_prepare }
+        - { rid: m_none, role: release_venv }
+        - { rid: m_pending, role: release_prepare }
+        - { rid: m_pending, role: release_venv }
+        - { rid: m_error, role: release_prepare }
+        - { rid: m_error, role: release_venv }
+
+    - name: Case 1 - Run release_migrate on m_none (no pending migrations, allow=false)
+      ansible.builtin.include_role:
+        name: release_migrate
+      vars:
+        release_migrate_app_name: app_beta
+        release_migrate_release_id: m_none
+        release_migrate_allow_migrations: false
+
+    - name: Read recorded state for m_none
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/shared/state/migrations-m_none.json
+      register: mig_state_none_raw
+
+    - name: Case 2 - Run release_migrate on m_pending with allow_migrations=false (must block)
+      block:
+        - name: Attempt unauthorized migration on m_pending
+          ansible.builtin.include_role:
+            name: release_migrate
+          vars:
+            release_migrate_app_name: app_beta
+            release_migrate_release_id: m_pending
+            release_migrate_allow_migrations: false
+
+        - name: Fail if unauthorized migration was not blocked
+          ansible.builtin.fail:
+            msg: "Pending migration should have been blocked when allow_migrations=false."
+      rescue:
+        - name: Record expected block for unauthorized migration
+          ansible.builtin.set_fact:
+            issue21_pending_blocked: true
+
+    - name: Read recorded state for blocked m_pending
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/shared/state/migrations-m_pending.json
+      register: mig_state_blocked_raw
+
+    - name: Case 3 - Run release_migrate on m_pending with allow_migrations=true (must apply)
+      ansible.builtin.include_role:
+        name: release_migrate
+      vars:
+        release_migrate_app_name: app_beta
+        release_migrate_release_id: m_pending
+        release_migrate_allow_migrations: true
+
+    - name: Read recorded state for applied m_pending
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/shared/state/migrations-m_pending.json
+      register: mig_state_applied_raw
+
+    - name: Case 4 - Run release_migrate on m_error with allow_migrations=true (must fail)
+      block:
+        - name: Attempt failing migration on m_error
+          ansible.builtin.include_role:
+            name: release_migrate
+          vars:
+            release_migrate_app_name: app_beta
+            release_migrate_release_id: m_error
+            release_migrate_allow_migrations: true
+
+        - name: Fail if broken migration unexpectedly succeeded
+          ansible.builtin.fail:
+            msg: "Failing migration on m_error should have failed."
+      rescue:
+        - name: Record expected failure for broken migration
+          ansible.builtin.set_fact:
+            issue21_error_failed: true
+
+    - name: Read recorded state for failed m_error and current symlink
+      ansible.builtin.slurp:
+        src: /opt/apps/app_beta/shared/state/migrations-m_error.json
+      register: mig_state_error_raw
+
+    - name: Stat app_beta current symlink after migration tests
+      ansible.builtin.stat:
+        path: /opt/apps/app_beta/current
+      register: beta_current_after_mig
+
+    - name: Assert all four migration policy scenarios and preserved current target
+      ansible.builtin.assert:
+        that:
+          - (mig_state_none_raw.content | b64decode | from_json).status == "none"
+          - not (mig_state_none_raw.content | b64decode | from_json).schema_changed
+          - issue21_pending_blocked | default(false) | bool
+          - (mig_state_blocked_raw.content | b64decode | from_json).status == "blocked"
+          - not (mig_state_blocked_raw.content | b64decode | from_json).schema_changed
+          - (mig_state_applied_raw.content | b64decode | from_json).status == "applied"
+          - (mig_state_applied_raw.content | b64decode | from_json).applied
+          - (mig_state_applied_raw.content | b64decode | from_json).schema_changed
+          - issue21_error_failed | default(false) | bool
+          - (mig_state_error_raw.content | b64decode | from_json).status == "failed"
+          - (mig_state_error_raw.content | b64decode | from_json).schema_changed
+          - beta_current_after_mig.stat.lnk_source == "/opt/apps/app_beta/releases/r1"

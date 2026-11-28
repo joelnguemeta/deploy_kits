@@ -90,4 +90,4 @@ def test_prepare_release_playbook_is_discoverable_and_uses_release_prepare() -> 
     play = content[0]
     assert play["become"] is True
     role_names = [r["role"] if isinstance(r, dict) else r for r in play["roles"]]
-    assert role_names == ["release_prepare", "release_venv", "release_static"]
+    assert role_names == ["release_prepare", "release_venv", "release_static", "release_migrate"]
