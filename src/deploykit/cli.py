@@ -23,6 +23,13 @@ from deploykit.locking import (
     acquire_app_lock,
     acquire_vps_lock,
 )
+from deploykit.operation_state import (
+    UNCERTAIN_STATE_EXIT_CODE,
+    OperationTracker,
+    UncertainOperationError,
+    detect_ssh_interruption,
+    format_recovery_checks,
+)
 
 app = typer.Typer(
     name="deploykit",
@@ -228,8 +235,36 @@ def lock(
             help="Acquire lock on a local directory instead of over SSH (for on-host/test runs).",
         ),
     ] = None,
+    state_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--state-dir",
+            help="Directory storing confirmed steps and interrupted-operation state.",
+        ),
+    ] = None,
+    release_id: Annotated[
+        str | None,
+        typer.Option(
+            "--release-id",
+            help="Optional release identifier recorded in operation state.",
+        ),
+    ] = None,
+    step: Annotated[
+        str,
+        typer.Option(
+            "--step",
+            help="Step name recorded while the wrapped mutating command executes.",
+        ),
+    ] = "execute",
+    acknowledge_uncertain: Annotated[
+        bool,
+        typer.Option(
+            "--acknowledge-uncertain",
+            help="Acknowledge that remote VPS state was verified after an SSH interruption.",
+        ),
+    ] = False,
 ) -> None:
-    """Acquire the exclusive per-application lock before running a mutating operation."""
+    """Acquire the required lock before running a mutating operation and track confirmed steps."""
     if not command:
         typer.echo("A command to execute under lock is required.", err=True)
         raise typer.Exit(code=2)
@@ -245,6 +280,21 @@ def lock(
     ) as exc:
         typer.echo(f"Invalid configuration: {exc}", err=True)
         raise typer.Exit(code=2) from None
+
+    resolved_state_dir = state_dir or (config_file.resolve().parent / ".deploykit-state")
+    tracker = OperationTracker(
+        state_dir=resolved_state_dir,
+        app_name=config.app.name,
+        domain=config.app.domain,
+        operation=operation,
+        release_id=release_id,
+    )
+
+    try:
+        tracker.check_previous_state(acknowledge_uncertain=acknowledge_uncertain)
+    except UncertainOperationError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=UNCERTAIN_STATE_EXIT_CODE) from None
 
     target: LockTarget = (
         LocalLockTarget(lock_dir=local_lock_dir)
@@ -268,8 +318,12 @@ def lock(
                 wait_timeout=wait_timeout,
             )
         )
-        with lock_ctx:
+        with lock_ctx as session:
+            tracker.start()
+            tracker.confirm_step("lock_acquired")
+            tracker.begin_step(step)
             completed = subprocess.run(command, check=False)
+            lock_still_alive = session.alive
     except LockContentionError as exc:
         typer.echo(f"Lock contention: {exc}", err=True)
         raise typer.Exit(code=LOCK_CONTENTION_EXIT_CODE) from None
@@ -277,5 +331,17 @@ def lock(
         typer.echo(f"Lock error: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
+    if detect_ssh_interruption(exit_code=completed.returncode, lock_alive=lock_still_alive):
+        record = tracker.mark_uncertain(
+            f"Remote connection interrupted during step '{step}' (exit={completed.returncode}, "
+            f"lock_alive={lock_still_alive})."
+        )
+        typer.echo(format_recovery_checks(record), err=True)
+        raise typer.Exit(code=UNCERTAIN_STATE_EXIT_CODE)
+
     if completed.returncode != 0:
+        tracker.mark_failed(f"Step '{step}' failed with exit code {completed.returncode}.")
         raise typer.Exit(code=completed.returncode)
+
+    tracker.confirm_step(step)
+    tracker.mark_succeeded()
