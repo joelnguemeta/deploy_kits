@@ -1,0 +1,73 @@
+---
+- name: Install shared base packages for PostgreSQL, Nginx, and Python
+  ansible.builtin.apt:
+    name: "{{ deploykit_base_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create root directory for deployed applications
+  ansible.builtin.file:
+    path: "{{ deploykit_apps_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Persist DeployKit runtime directory via tmpfiles.d
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/deploykit-runtime.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: "d {{ deploykit_runtime_dir }} 0755 root root -\n"
+  notify: Apply systemd-tmpfiles
+
+- name: Ensure DeployKit runtime directory exists
+  ansible.builtin.file:
+    path: "{{ deploykit_runtime_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Remove default Ubuntu Nginx virtual host
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  notify: Validate and reload nginx
+
+- name: Install catch-all Nginx virtual host rejecting unknown hosts
+  ansible.builtin.template:
+    src: nginx_default_reject.conf.j2
+    dest: /etc/nginx/sites-available/000-default-reject.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Validate and reload nginx
+
+- name: Enable catch-all Nginx virtual host
+  ansible.builtin.file:
+    src: /etc/nginx/sites-available/000-default-reject.conf
+    dest: /etc/nginx/sites-enabled/000-default-reject.conf
+    state: link
+  notify: Validate and reload nginx
+
+- name: Ensure Nginx service is enabled and running
+  ansible.builtin.systemd_service:
+    name: nginx
+    state: started
+    enabled: true
+
+- name: Restrict PostgreSQL to localhost connections
+  ansible.builtin.lineinfile:
+    path: "/etc/postgresql/{{ deploykit_postgres_version }}/main/postgresql.conf"
+    regexp: "^#?listen_addresses\\s*="
+    line: "listen_addresses = 'localhost'"
+  notify: Restart postgresql
+
+- name: Ensure PostgreSQL service is enabled and running
+  ansible.builtin.systemd_service:
+    name: postgresql
+    state: started
+    enabled: true
