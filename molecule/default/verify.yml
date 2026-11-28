@@ -241,7 +241,7 @@
                   app = os.environ.get("APP_MARKER", "unknown")
                   if self.path == "/healthz/":
                       status, ctype = 200, "application/json"
-                      body = json.dumps({"app": app, "pid": os.getpid(), "path": self.path}).encode("utf-8")
+                      body = json.dumps({"app": app, "pid": os.getpid(), "path": self.path, "release": os.environ.get("DEPLOYKIT_RELEASE_ID", "")}).encode("utf-8")
                   elif self.path == "/api/ping/":
                       status, ctype = 200, "application/json"
                       body = json.dumps({"ok": True, "app": app}).encode("utf-8")
@@ -1079,3 +1079,175 @@
           - (nginx_probes.healthz_beta.body | from_json).app == "beta"
           - nginx_probes.unknown_host.status == 0
         fail_msg: "Nginx probes: {{ nginx_probes | to_json }}"
+
+    # --- Issue #23: Atomic release activation and web service restart ---
+    - name: Build app_alpha release a2 archive on controller
+      delegate_to: localhost
+      become: false
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import hashlib, io, json, pathlib, tarfile
+            out = pathlib.Path("/tmp/molecule-issue23")
+            out.mkdir(parents=True, exist_ok=True)
+            manage = (
+                "import os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == 'collectstatic':\n"
+                "    root = pathlib.Path(os.environ['DJANGO_STATIC_ROOT'])\n"
+                "    root.mkdir(parents=True, exist_ok=True)\n"
+                "    (root / 'app.css').write_text('a2')\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == 'migrate' and '--plan' in args:\n"
+                "    print('No planned migration operations.')\n"
+                "sys.exit(0)\n"
+            ).encode("utf-8")
+            manifest = json.dumps({
+                "schema_version": 1,
+                "app_name": "app_alpha",
+                "release_id": "a2",
+                "backend_revision": "aaaaaaa",
+                "frontend_revision": "bbbbbbb",
+                "packaged_at": "2026-11-28T12:00:00Z",
+            }).encode("utf-8")
+            p = out / "alpha-a2.tar.gz"
+            with tarfile.open(p, "w:gz") as tf:
+                for arc, data in [
+                    ("manifest.json", manifest),
+                    ("backend/requirements.txt", b"\n"),
+                    ("backend/manage.py", manage),
+                    ("frontend_dist/index.html", b"<html>a2</html>"),
+                ]:
+                    info = tarfile.TarInfo(name=arc)
+                    info.size = len(data)
+                    info.mode = 0o644
+                    tf.addfile(info, io.BytesIO(data))
+            print(json.dumps({"path": str(p), "sha": hashlib.sha256(p.read_bytes()).hexdigest()}))
+      register: issue23_archive_raw
+      changed_when: false
+
+    - name: Parse app_alpha a2 archive metadata
+      ansible.builtin.set_fact:
+        issue23_archive: "{{ issue23_archive_raw.stdout | from_json }}"
+
+    - name: Prepare app_alpha release a2 without activating it
+      ansible.builtin.include_role:
+        name: "{{ item }}"
+      vars:
+        release_prepare_app_name: app_alpha
+        release_prepare_release_id: a2
+        release_prepare_archive_src: "{{ issue23_archive.path }}"
+        release_prepare_archive_sha256: "{{ issue23_archive.sha }}"
+        release_venv_app_name: app_alpha
+        release_venv_release_id: a2
+        release_static_app_name: app_alpha
+        release_static_release_id: a2
+        release_migrate_app_name: app_alpha
+        release_migrate_release_id: a2
+        release_migrate_allow_migrations: false
+      loop:
+        - release_prepare
+        - release_venv
+        - release_static
+        - release_migrate
+
+    - name: Install the Unix-socket WSGI stub as gunicorn in release a2
+      ansible.builtin.copy:
+        src: /opt/apps/app_alpha/releases/r1/.venv/bin/gunicorn
+        dest: /opt/apps/app_alpha/releases/a2/.venv/bin/gunicorn
+        remote_src: true
+        owner: root
+        group: app_alpha
+        mode: "0750"
+
+    - name: Capture state before activating a2 (A1 serving, B witness)
+      ansible.builtin.command:
+        cmd: "systemctl show -p MainPID --value deploykit-{{ item }}-web.service"
+      register: issue23_pids_before
+      changed_when: false
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Refuse activating release s_bad that has no collected staticfiles
+      block:
+        - name: Attempt activation of unprepared app_beta release s_bad
+          ansible.builtin.include_role:
+            name: release_activate
+          vars:
+            release_activate_app_name: app_beta
+            release_activate_release_id: s_bad
+
+        - name: Fail if unprepared release was activated
+          ansible.builtin.fail:
+            msg: "Activation of s_bad should have been refused."
+      rescue:
+        - name: Record expected refusal
+          ansible.builtin.set_fact:
+            issue23_refused: true
+
+    - name: Stat app_beta current after refused activation
+      ansible.builtin.stat:
+        path: /opt/apps/app_beta/current
+        follow: false
+      register: issue23_beta_current_refused
+
+    - name: Activate app_alpha release a2 over a1
+      ansible.builtin.include_role:
+        name: release_activate
+      vars:
+        release_activate_app_name: app_alpha
+        release_activate_release_id: a2
+
+    - name: Capture state after activating a2
+      ansible.builtin.command:
+        cmd: "systemctl show -p MainPID --value deploykit-{{ item }}-web.service"
+      register: issue23_pids_after
+      changed_when: false
+      loop:
+        - app_alpha
+        - app_beta
+
+    - name: Read activation record, new current link, and what the web service now serves
+      ansible.builtin.command:
+        cmd: "{{ item }}"
+      register: issue23_after
+      changed_when: false
+      loop:
+        - cat /opt/apps/app_alpha/shared/state/activation.json
+        - readlink /opt/apps/app_alpha/current
+        - ls /opt/apps/app_alpha
+        - curl -sSf --unix-socket /run/deploykit/app_alpha/web.sock http://localhost/healthz/
+        - curl -sSf --unix-socket /run/deploykit/app_beta/web.sock http://localhost/healthz/
+
+    - name: Activate app_alpha a2 again (idempotent, no restart)
+      ansible.builtin.include_role:
+        name: release_activate
+      vars:
+        release_activate_app_name: app_alpha
+        release_activate_release_id: a2
+
+    - name: Capture app_alpha PID after repeated activation
+      ansible.builtin.command:
+        cmd: systemctl show -p MainPID --value deploykit-app_alpha-web.service
+      register: issue23_pid_repeat
+      changed_when: false
+
+    - name: Assert atomic activation, previous target kept, A restarted and B untouched
+      ansible.builtin.assert:
+        that:
+          - issue23_refused | default(false) | bool
+          - issue23_beta_current_refused.stat.lnk_source == "/opt/apps/app_beta/releases/r1"
+          - issue23_after.results[1].stdout == "/opt/apps/app_alpha/releases/a2"
+          - (issue23_after.results[0].stdout | from_json).previous_target == "/opt/apps/app_alpha/releases/r1"
+          - (issue23_after.results[0].stdout | from_json).previous_release == "r1"
+          - (issue23_after.results[0].stdout | from_json).new_release == "a2"
+          - "'current.deploykit-new' not in issue23_after.results[2].stdout"
+          - issue23_pids_after.results[0].stdout != issue23_pids_before.results[0].stdout
+          - issue23_pids_after.results[0].stdout | int > 0
+          - issue23_pids_after.results[1].stdout == issue23_pids_before.results[1].stdout
+          - (issue23_after.results[3].stdout | from_json).release == "a2"
+          - (issue23_after.results[4].stdout | from_json).app == "beta"
+          - issue23_pid_repeat.stdout == issue23_pids_after.results[0].stdout

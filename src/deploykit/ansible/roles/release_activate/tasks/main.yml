@@ -1,0 +1,127 @@
+---
+- name: Validate release activation parameters
+  ansible.builtin.assert:
+    that:
+      - release_activate_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_activate_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+    fail_msg: "Invalid release_activate parameters (app_name or release_id)."
+
+- name: Compute release activation paths
+  ansible.builtin.set_fact:
+    release_activate_app_dir: "{{ release_activate_apps_root }}/{{ release_activate_app_name }}"
+    release_activate_target: "{{ release_activate_apps_root }}/{{ release_activate_app_name }}/releases/{{ release_activate_release_id }}"
+    release_activate_current: "{{ release_activate_apps_root }}/{{ release_activate_app_name }}/current"
+    release_activate_current_tmp: "{{ release_activate_apps_root }}/{{ release_activate_app_name }}/current.deploykit-new"
+    release_activate_state_file: "{{ release_activate_apps_root }}/{{ release_activate_app_name }}/shared/state/activation.json"
+    release_activate_migration_state_file: >-
+      {{ release_activate_apps_root }}/{{ release_activate_app_name }}/shared/state/migrations-{{ release_activate_release_id }}.json
+    release_activate_service: "deploykit-{{ release_activate_app_name }}-web.service"
+
+- name: Check that the release was fully prepared
+  ansible.builtin.stat:
+    path: "{{ release_activate_target }}/{{ item }}"
+  register: release_activate_markers
+  loop:
+    - .artifact.sha256
+    - .venv.ready
+    - .staticfiles.ready
+
+- name: Refuse activating a release that is not fully prepared
+  ansible.builtin.fail:
+    msg: >-
+      Release '{{ release_activate_release_id }}' of '{{ release_activate_app_name }}' is not fully prepared
+      (missing {{ item.item }}); current was not modified.
+  when: not item.stat.exists
+  loop: "{{ release_activate_markers.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Read recorded migration state of the release
+  ansible.builtin.slurp:
+    src: "{{ release_activate_migration_state_file }}"
+  register: release_activate_migration_raw
+  failed_when: false
+
+- name: Refuse activating a release whose migrations are not settled
+  ansible.builtin.fail:
+    msg: >-
+      Release '{{ release_activate_release_id }}' of '{{ release_activate_app_name }}' has no settled migration state
+      (expected none or applied); current was not modified.
+  when: >-
+    release_activate_migration_raw.content is not defined or
+    (release_activate_migration_raw.content | b64decode | from_json).status not in ['none', 'applied']
+
+- name: Inspect current release link
+  ansible.builtin.stat:
+    path: "{{ release_activate_current }}"
+    follow: false
+  register: release_activate_current_stat
+
+- name: Refuse replacing a current path that is not a symlink
+  ansible.builtin.fail:
+    msg: "{{ release_activate_current }} exists and is not a symlink; refusing to replace it."
+  when:
+    - release_activate_current_stat.stat.exists
+    - not release_activate_current_stat.stat.islnk
+
+- name: Remember previous release target
+  ansible.builtin.set_fact:
+    release_activate_previous_target: "{{ release_activate_current_stat.stat.lnk_source | default('') }}"
+
+- name: Switch release when it is not already active
+  when: release_activate_previous_target != release_activate_target
+  block:
+    - name: Record previous and new release targets before switching
+      ansible.builtin.copy:
+        dest: "{{ release_activate_state_file }}"
+        owner: root
+        group: root
+        mode: "0640"
+        content: "{{ release_activate_record | to_nice_json }}\n"
+      vars:
+        release_activate_record:
+          app: "{{ release_activate_app_name }}"
+          previous_target: "{{ release_activate_previous_target }}"
+          previous_release: "{{ release_activate_previous_target | basename }}"
+          new_target: "{{ release_activate_target }}"
+          new_release: "{{ release_activate_release_id }}"
+          activated_at: "{{ ansible_facts['date_time']['iso8601'] }}"
+
+    - name: Create temporary symlink to the new release
+      ansible.builtin.file:
+        src: "{{ release_activate_target }}"
+        dest: "{{ release_activate_current_tmp }}"
+        state: link
+        force: true
+        owner: root
+        group: "{{ release_activate_app_name }}"
+
+    - name: Atomically replace current with the new symlink
+      ansible.builtin.command:
+        argv:
+          - mv
+          - -T
+          - "{{ release_activate_current_tmp }}"
+          - "{{ release_activate_current }}"
+      changed_when: true
+
+    - name: Restart only this application web service
+      ansible.builtin.systemd_service:
+        name: "{{ release_activate_service }}"
+        state: restarted
+
+    - name: Wait for the restarted web service to accept connections on its Unix socket
+      ansible.builtin.command:
+        argv:
+          - curl
+          - -s
+          - -o
+          - /dev/null
+          - --unix-socket
+          - "{{ release_activate_runtime_dir }}/{{ release_activate_app_name }}/web.sock"
+          - http://localhost/
+      register: release_activate_ready
+      until: release_activate_ready.rc == 0
+      retries: "{{ release_activate_ready_retries }}"
+      delay: "{{ release_activate_ready_delay }}"
+      changed_when: false

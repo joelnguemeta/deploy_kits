@@ -1,0 +1,7 @@
+---
+release_activate_app_name: ""
+release_activate_release_id: ""
+release_activate_apps_root: /opt/apps
+release_activate_runtime_dir: /run/deploykit
+release_activate_ready_retries: 15
+release_activate_ready_delay: 1

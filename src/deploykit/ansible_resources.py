@@ -11,6 +11,7 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "playbooks/bootstrap.yml",
     "playbooks/provision.yml",
     "playbooks/prepare_release.yml",
+    "playbooks/activate_release.yml",
     "roles/base/defaults/main.yml",
     "roles/base/handlers/main.yml",
     "roles/base/meta/main.yml",
@@ -45,6 +46,9 @@ REQUIRED_ANSIBLE_FILES: tuple[str, ...] = (
     "roles/release_migrate/defaults/main.yml",
     "roles/release_migrate/meta/main.yml",
     "roles/release_migrate/tasks/main.yml",
+    "roles/release_activate/defaults/main.yml",
+    "roles/release_activate/meta/main.yml",
+    "roles/release_activate/tasks/main.yml",
 )
 
 

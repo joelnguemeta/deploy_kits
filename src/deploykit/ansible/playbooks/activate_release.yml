@@ -1,0 +1,21 @@
+---
+- name: Activate a prepared release and restart only its application web service
+  hosts: all
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Verify target OS is Ubuntu 24.04
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version == "24.04"
+        fail_msg: >-
+          DeployKit V1 requires Ubuntu 24.04.
+          Detected: {{ ansible_distribution }} {{ ansible_distribution_version }}.
+
+  roles:
+    - role: release_activate
+      vars:
+        release_activate_app_name: "{{ app_name }}"
+        release_activate_release_id: "{{ release_id }}"
