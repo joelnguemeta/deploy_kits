@@ -780,7 +780,7 @@
             mode = {mode!r}
             marker = pathlib.Path("/opt/apps/app_beta/shared/media/.migrated_m_pending")
             args = sys.argv[1:]
-            assert args and args[0] == "migrate", f"unexpected args: {{args}}"
+            assert args and args[0] == "migrate", "unexpected args: " + repr(args)
             if "--plan" in args:
                 if mode == "none" or (mode == "pending" and marker.exists()):
                     print("No planned migration operations.")
