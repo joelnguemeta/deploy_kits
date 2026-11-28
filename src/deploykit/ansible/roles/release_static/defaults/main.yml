@@ -1,0 +1,6 @@
+---
+release_static_app_name: ""
+release_static_release_id: ""
+release_static_settings_module: ""
+release_static_apps_root: /opt/apps
+release_static_www_user: www-data

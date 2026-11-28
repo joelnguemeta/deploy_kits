@@ -1,0 +1,95 @@
+---
+- name: Validate release static collection parameters
+  ansible.builtin.assert:
+    that:
+      - release_static_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_static_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+    fail_msg: "Invalid release_static parameters (app_name or release_id)."
+
+- name: Compute release static paths
+  ansible.builtin.set_fact:
+    release_static_release_dir: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}
+    release_static_backend_dir: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}/backend
+    release_static_venv_python: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}/.venv/bin/python
+    release_static_dir: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}/staticfiles
+    release_static_env_file: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/shared/.env
+    release_static_release_env_file: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}/.deploykit-release.env
+    release_static_ready_file: >-
+      {{ release_static_apps_root }}/{{ release_static_app_name }}/releases/{{ release_static_release_id }}/.staticfiles.ready
+
+- name: Check if release staticfiles are already marked ready
+  ansible.builtin.stat:
+    path: "{{ release_static_ready_file }}"
+  register: release_static_ready_stat
+
+- name: Collect Django static files for this release
+  when: not release_static_ready_stat.stat.exists
+  block:
+    - name: Ensure isolated release staticfiles directory exists for collection
+      ansible.builtin.file:
+        path: "{{ release_static_dir }}"
+        state: directory
+        owner: "{{ release_static_app_name }}"
+        group: "{{ release_static_app_name }}"
+        mode: "0750"
+
+    - name: Run manage.py collectstatic with release environment and isolated STATIC_ROOT
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          set -a
+          if [ -f "$DEPLOYKIT_SHARED_ENV" ]; then
+            . "$DEPLOYKIT_SHARED_ENV"
+          fi
+          if [ -f "$DEPLOYKIT_RELEASE_ENV" ]; then
+            . "$DEPLOYKIT_RELEASE_ENV"
+          fi
+          if [ -n "${DEPLOYKIT_SETTINGS_OVERRIDE:-}" ]; then
+            export DJANGO_SETTINGS_MODULE="$DEPLOYKIT_SETTINGS_OVERRIDE"
+          fi
+          set +a
+          exec "$DEPLOYKIT_VENV_PYTHON" "$DEPLOYKIT_BACKEND_DIR/manage.py" collectstatic --noinput --clear
+        chdir: "{{ release_static_backend_dir }}"
+      become: true
+      become_user: "{{ release_static_app_name }}"
+      environment:
+        DEPLOYKIT_SHARED_ENV: "{{ release_static_env_file }}"
+        DEPLOYKIT_RELEASE_ENV: "{{ release_static_release_env_file }}"
+        DEPLOYKIT_SETTINGS_OVERRIDE: "{{ release_static_settings_module }}"
+        DEPLOYKIT_VENV_PYTHON: "{{ release_static_venv_python }}"
+        DEPLOYKIT_BACKEND_DIR: "{{ release_static_backend_dir }}"
+        DEPLOYKIT_STATIC_ROOT: "{{ release_static_dir }}"
+        DJANGO_STATIC_ROOT: "{{ release_static_dir }}"
+      changed_when: true
+
+    - name: Lock ownership and read-only permissions on collected staticfiles
+      ansible.builtin.file:
+        path: "{{ release_static_dir }}"
+        state: directory
+        owner: root
+        group: "{{ release_static_app_name }}"
+        mode: "u=rwX,g=rX,o="
+        recurse: true
+
+    - name: Grant Nginx read-only recursive ACL on collected staticfiles
+      ansible.posix.acl:
+        path: "{{ release_static_dir }}"
+        entity: "{{ release_static_www_user }}"
+        etype: user
+        permissions: r-X
+        recursive: true
+        state: present
+
+    - name: Mark release staticfiles as ready
+      ansible.builtin.copy:
+        dest: "{{ release_static_ready_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "ready\n"
