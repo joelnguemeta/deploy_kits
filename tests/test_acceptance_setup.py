@@ -58,3 +58,18 @@ def test_acceptance_shell_scripts_have_valid_bash_syntax() -> None:
             ["bash", "-n", str(path)], capture_output=True, text=True, check=False
         )
         assert proc.returncode == 0, f"bash -n failed for {script}: {proc.stderr}"
+
+
+def test_second_user_walkthrough_and_playwright_e2e_cover_issue_34() -> None:
+    guide = (REPO_ROOT / "docs" / "acceptance-second-user.md").read_text(encoding="utf-8")
+    assert "CD · Deploy Recette" in guide
+    assert "SHA-256" in guide
+    assert "Interventions manuelles" in guide
+    assert "/dashboard/projects/42" in guide
+    assert "Playwright" in guide
+
+    e2e_source = (REPO_ROOT / "acceptance" / "test_browser_e2e.py").read_text(encoding="utf-8")
+    compile(e2e_source, "acceptance/test_browser_e2e.py", "exec")
+    assert "page.reload" in e2e_source
+    assert "app_beta" in e2e_source
+    assert "/deploykit-release.json" in e2e_source
