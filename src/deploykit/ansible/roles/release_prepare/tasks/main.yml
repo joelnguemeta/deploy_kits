@@ -1,0 +1,142 @@
+---
+- name: Validate release preparation parameters
+  ansible.builtin.assert:
+    that:
+      - release_prepare_app_name is match('^[a-z][a-z0-9_]{1,29}$')
+      - release_prepare_release_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$')
+      - release_prepare_archive_src | string | length > 0
+      - release_prepare_archive_sha256 | lower is match('^[a-f0-9]{64}$')
+    fail_msg: "Invalid release preparation inputs (app_name, release_id, archive_src, or sha256)."
+
+- name: Set release paths and normalized digest
+  ansible.builtin.set_fact:
+    release_prepare_target_dir: >-
+      {{ release_prepare_apps_root }}/{{ release_prepare_app_name }}/releases/{{ release_prepare_release_id }}
+    release_prepare_sha_file: >-
+      {{ release_prepare_apps_root }}/{{ release_prepare_app_name }}/releases/{{ release_prepare_release_id }}/.artifact.sha256
+    release_prepare_expected_sha: "{{ release_prepare_archive_sha256 | lower | trim }}"
+    release_prepare_remote_archive: >-
+      /tmp/deploykit-{{ release_prepare_app_name }}-{{ release_prepare_release_id }}.tar.gz
+    release_prepare_remote_script: >-
+      /tmp/deploykit-verify-extract-{{ release_prepare_app_name }}-{{ release_prepare_release_id }}.py
+
+- name: Check if release digest marker already exists
+  ansible.builtin.stat:
+    path: "{{ release_prepare_sha_file }}"
+  register: release_prepare_sha_stat
+
+- name: Read existing release digest marker when present
+  ansible.builtin.slurp:
+    src: "{{ release_prepare_sha_file }}"
+  register: release_prepare_existing_sha_raw
+  when: release_prepare_sha_stat.stat.exists
+
+- name: Refuse reusing an existing release_id with a different SHA-256 digest
+  ansible.builtin.fail:
+    msg: >-
+      Release '{{ release_prepare_release_id }}' for '{{ release_prepare_app_name }}' already exists
+      with digest '{{ release_prepare_existing_sha_raw.content | b64decode | trim }}',
+      refusing different digest '{{ release_prepare_expected_sha }}'.
+  when:
+    - release_prepare_sha_stat.stat.exists
+    - (release_prepare_existing_sha_raw.content | b64decode | trim) != release_prepare_expected_sha
+
+- name: Transfer, verify, and extract release archive without touching current
+  when: not release_prepare_sha_stat.stat.exists
+  block:
+    - name: Remove incomplete release directory if previous preparation failed
+      ansible.builtin.file:
+        path: "{{ release_prepare_target_dir }}"
+        state: absent
+
+    - name: Upload release archive to temporary location on target
+      ansible.builtin.copy:
+        src: "{{ release_prepare_archive_src }}"
+        dest: "{{ release_prepare_remote_archive }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Upload remote archive verification script
+      ansible.builtin.copy:
+        src: verify_and_extract.py
+        dest: "{{ release_prepare_remote_script }}"
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Verify archive integrity and safety before extracting into release directory
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ release_prepare_remote_script }}"
+          - --archive
+          - "{{ release_prepare_remote_archive }}"
+          - --dest
+          - "{{ release_prepare_target_dir }}"
+          - --sha256
+          - "{{ release_prepare_expected_sha }}"
+          - --app
+          - "{{ release_prepare_app_name }}"
+          - --release-id
+          - "{{ release_prepare_release_id }}"
+      changed_when: true
+
+    - name: Set administrative ownership on prepared release tree
+      ansible.builtin.file:
+        path: "{{ release_prepare_target_dir }}"
+        state: directory
+        owner: root
+        group: "{{ release_prepare_app_name }}"
+        recurse: true
+
+    - name: Set release root directory permissions
+      ansible.builtin.file:
+        path: "{{ release_prepare_target_dir }}"
+        state: directory
+        owner: root
+        group: "{{ release_prepare_app_name }}"
+        mode: "0750"
+
+    - name: Grant Nginx traverse-only ACL on release root directory
+      ansible.posix.acl:
+        path: "{{ release_prepare_target_dir }}"
+        entity: "{{ release_prepare_www_user }}"
+        etype: user
+        permissions: "--x"
+        state: present
+
+    - name: Grant Nginx read-only recursive ACL on frontend_dist directory
+      ansible.posix.acl:
+        path: "{{ release_prepare_target_dir }}/frontend_dist"
+        entity: "{{ release_prepare_www_user }}"
+        etype: user
+        permissions: r-X
+        recursive: true
+        state: present
+
+    - name: Write release runtime metadata environment file
+      ansible.builtin.copy:
+        dest: "{{ release_prepare_target_dir }}/.deploykit-release.env"
+        owner: root
+        group: "{{ release_prepare_app_name }}"
+        mode: "0640"
+        content: |
+          DEPLOYKIT_APP_NAME={{ release_prepare_app_name }}
+          DEPLOYKIT_RELEASE_ID={{ release_prepare_release_id }}
+
+    - name: Record immutable artifact SHA-256 marker for release
+      ansible.builtin.copy:
+        dest: "{{ release_prepare_sha_file }}"
+        owner: root
+        group: root
+        mode: "0644"
+        content: "{{ release_prepare_expected_sha }}\n"
+  always:
+    - name: Clean up temporary uploaded archive and verifier script
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ release_prepare_remote_archive }}"
+        - "{{ release_prepare_remote_script }}"

@@ -1,0 +1,7 @@
+---
+release_prepare_app_name: ""
+release_prepare_release_id: ""
+release_prepare_archive_src: ""
+release_prepare_archive_sha256: ""
+release_prepare_apps_root: /opt/apps
+release_prepare_www_user: www-data
