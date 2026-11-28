@@ -9,6 +9,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 
+from deploykit.artifact import ArtifactError, package_release
 from deploykit.config import load_config
 
 app = typer.Typer(
@@ -77,3 +78,42 @@ def validate(
         f"domain={config.app.domain} "
         f"target={config.ssh.user}@{config.ssh.host}:{config.ssh.port}"
     )
+
+
+@app.command()
+def package(
+    backend_dir: Annotated[
+        Path,
+        typer.Option(
+            "--backend-dir",
+            help="Path to the Django backend source directory.",
+        ),
+    ],
+    frontend_dir: Annotated[
+        Path,
+        typer.Option(
+            "--frontend-dir",
+            help="Path to the compiled React build directory (must contain index.html).",
+        ),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option(
+            "--output",
+            "-o",
+            help="Destination path for the generated .tar.gz release archive.",
+        ),
+    ],
+) -> None:
+    """Assemble backend/ and frontend_dist/ into a release archive."""
+    try:
+        archive_path = package_release(
+            backend_dir=backend_dir,
+            frontend_dir=frontend_dir,
+            output_path=output,
+        )
+    except ArtifactError as exc:
+        typer.echo(f"Packaging error: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    typer.echo(f"Archive created: {archive_path}")
