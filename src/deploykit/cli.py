@@ -28,6 +28,11 @@ from deploykit.locking import (
     acquire_app_lock,
     acquire_vps_lock,
 )
+from deploykit.logs import (
+    DEFAULT_LOG_MAX_LINES,
+    collect_filtered_gunicorn_logs,
+    format_failure_log_block,
+)
 from deploykit.operation_state import (
     UNCERTAIN_STATE_EXIT_CODE,
     OperationTracker,
@@ -390,6 +395,36 @@ def status(
             help="Emit release status report as JSON.",
         ),
     ] = False,
+    include_logs: Annotated[
+        bool,
+        typer.Option(
+            "--include-logs",
+            help="Append a bounded, secret-redacted Gunicorn log excerpt for this app.",
+        ),
+    ] = False,
+    log_lines: Annotated[
+        int,
+        typer.Option(
+            "--log-lines",
+            min=1,
+            max=200,
+            help="Maximum number of Gunicorn log lines to include.",
+        ),
+    ] = DEFAULT_LOG_MAX_LINES,
+    local_log_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-log-file",
+            help="Read Gunicorn logs from a local file instead of remote journalctl.",
+        ),
+    ] = None,
+    local_env_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-env-file",
+            help="Optional local .env file whose secret values are redacted from logs.",
+        ),
+    ] = None,
 ) -> None:
     """Display last confirmed step, migrations, current target, and observed HTTP versions."""
     try:
@@ -422,7 +457,107 @@ def status(
             http_base_url=http_base_url,
         )
 
+    excerpt: str | None = None
+    if include_logs:
+        excerpt = collect_filtered_gunicorn_logs(
+            config,
+            max_lines=log_lines,
+            local_log_file=local_log_file,
+            local_env_file=local_env_file,
+        )
+
     if as_json:
-        typer.echo(json.dumps(report.model_dump(mode="json"), indent=2, sort_keys=True))
+        payload = report.model_dump(mode="json")
+        if excerpt is not None:
+            payload["gunicorn_logs"] = excerpt
+        typer.echo(json.dumps(payload, indent=2, sort_keys=True))
     else:
         typer.echo(format_release_status(report))
+        if excerpt is not None:
+            typer.echo("")
+            typer.echo(
+                format_failure_log_block(
+                    app_name=config.app.name,
+                    step=report.failed_step or report.last_confirmed_step,
+                    cause=report.http_observed.detail,
+                    log_excerpt=excerpt,
+                )
+            )
+
+
+@app.command()
+def logs(
+    config_file: Annotated[
+        Path,
+        typer.Option(
+            "--config",
+            "-c",
+            help="Path to the deploykit.yml configuration file.",
+        ),
+    ] = Path("deploykit.yml"),
+    lines: Annotated[
+        int,
+        typer.Option(
+            "--lines",
+            "-n",
+            min=1,
+            max=200,
+            help="Maximum number of Gunicorn log lines to display.",
+        ),
+    ] = DEFAULT_LOG_MAX_LINES,
+    step: Annotated[
+        str | None,
+        typer.Option(
+            "--step",
+            help="Optional failed step label to display above the log excerpt.",
+        ),
+    ] = None,
+    cause: Annotated[
+        str | None,
+        typer.Option(
+            "--cause",
+            help="Optional root-cause summary to display above the log excerpt.",
+        ),
+    ] = None,
+    local_log_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-log-file",
+            help="Read Gunicorn logs from a local file instead of remote journalctl.",
+        ),
+    ] = None,
+    local_env_file: Annotated[
+        Path | None,
+        typer.Option(
+            "--local-env-file",
+            help="Optional local .env file whose secret values are redacted from logs.",
+        ),
+    ] = None,
+) -> None:
+    """Display a bounded, secret-redacted Gunicorn log excerpt for this application only."""
+    try:
+        config = load_config(config_file)
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        yaml.YAMLError,
+        TypeError,
+        ValidationError,
+    ) as exc:
+        typer.echo(f"Invalid configuration: {exc}", err=True)
+        raise typer.Exit(code=2) from None
+
+    excerpt = collect_filtered_gunicorn_logs(
+        config,
+        max_lines=lines,
+        local_log_file=local_log_file,
+        local_env_file=local_env_file,
+    )
+    typer.echo(
+        format_failure_log_block(
+            app_name=config.app.name,
+            step=step,
+            cause=cause,
+            log_excerpt=excerpt,
+        )
+    )
