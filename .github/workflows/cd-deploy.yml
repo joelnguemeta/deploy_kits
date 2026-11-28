@@ -1,0 +1,83 @@
+name: CD · Deploy Recette
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: "Target application name (matches deploykit.yml app.name)"
+        required: true
+        default: "app_alpha"
+        type: string
+      release_id:
+        description: "Optional explicit release identifier"
+        required: false
+        default: ""
+        type: string
+      allow_migrations:
+        description: "Explicitly authorize pending Django migrations"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-recette-${{ inputs.app_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy ${{ inputs.app_name }} to recette
+    runs-on: ubuntu-24.04
+    environment: recette
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    steps:
+      - name: Checkout trusted ref
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install DeployKit (locked)
+        run: uv sync --locked --group ansible
+
+      - name: Configure isolated SSH identity and strict known_hosts
+        env:
+          DEPLOY_SSH_PRIVATE_KEY: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+        run: |
+          uv run --no-sync python scripts/setup_ssh_identity.py \
+            --ssh-dir "$HOME/.ssh" \
+            --host "$DEPLOY_SSH_HOST" \
+            --port "$DEPLOY_SSH_PORT" \
+            --user "$DEPLOY_SSH_USER" \
+            --github-env "$GITHUB_ENV"
+
+      - name: Verify remote SSH host key before any mutation
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+        run: |
+          ssh -T \
+            -i "$DEPLOYKIT_SSH_KEY_PATH" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$DEPLOYKIT_KNOWN_HOSTS_PATH" \
+            -o ConnectTimeout=10 \
+            -p "$DEPLOY_SSH_PORT" \
+            "${DEPLOY_SSH_USER}@${DEPLOY_SSH_HOST}" \
+            "true"
+
+      - name: Clean up temporary SSH private key
+        if: always()
+        run: rm -f "$HOME/.ssh/deploykit_id"
