@@ -26,6 +26,16 @@ deploykit = "deploykit.cli:app"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/deploykit"]
+artifacts = ["src/deploykit/ansible/**"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/deploykit/**",
+    "examples/**",
+    "tests/**",
+    "README.md",
+    "pyproject.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

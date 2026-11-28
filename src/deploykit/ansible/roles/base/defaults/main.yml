@@ -1,0 +1,16 @@
+---
+deploykit_apps_root: /opt/apps
+deploykit_runtime_dir: /run/deploykit
+deploykit_postgres_version: "16"
+deploykit_base_packages:
+  - acl
+  - ca-certificates
+  - curl
+  - libpq-dev
+  - nginx
+  - postgresql
+  - postgresql-contrib
+  - python3
+  - python3-psycopg2
+  - python3-venv
+  - tar
