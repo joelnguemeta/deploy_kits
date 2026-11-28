@@ -1,0 +1,72 @@
+name: CI · Python
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-python-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ruff:
+    name: Ruff (format & lint)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies (locked)
+        run: uv sync --locked
+
+      - name: Check formatting with Ruff
+        run: uv run --no-sync ruff format --check src tests
+
+      - name: Lint with Ruff
+        run: uv run --no-sync ruff check src tests
+
+  ty:
+    name: Type check (ty)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies (locked)
+        run: uv sync --locked
+
+      - name: Run ty type checker
+        run: uv run --no-sync ty check src tests
+
+  pytest:
+    name: Unit tests (pytest)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies (locked)
+        run: uv sync --locked
+
+      - name: Run pytest
+        run: uv run --no-sync pytest -v
