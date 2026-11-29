@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deploykit"
-version = "0.1.0"
+version = "1.0.0"
 description = "Native Django and React deployment automation on Ubuntu 24.04 VPS."
 readme = "README.md"
 requires-python = ">=3.11"
