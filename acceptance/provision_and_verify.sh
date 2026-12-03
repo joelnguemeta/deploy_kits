@@ -37,21 +37,26 @@ echo "4. Provisioning app_alpha (${ALPHA_DOMAIN}) and app_beta (${BETA_DOMAIN}).
 ALPHA_DB_PASS="${ALPHA_DB_PASS:-recette_alpha_db_pass}"
 BETA_DB_PASS="${BETA_DB_PASS:-recette_beta_db_pass}"
 
+ALPHA_ENV="$(printf 'DJANGO_ALLOWED_HOSTS=%s,localhost,127.0.0.1\nPOSTGRES_DB=app_alpha\nPOSTGRES_USER=app_alpha\nPOSTGRES_PASSWORD=%s\nPOSTGRES_HOST=127.0.0.1\n' "$ALPHA_DOMAIN" "$ALPHA_DB_PASS")"
+BETA_ENV="$(printf 'DJANGO_ALLOWED_HOSTS=%s,localhost,127.0.0.1\nPOSTGRES_DB=app_beta\nPOSTGRES_USER=app_beta\nPOSTGRES_PASSWORD=%s\nPOSTGRES_HOST=127.0.0.1\n' "$BETA_DOMAIN" "$BETA_DB_PASS")"
+
 uv run --no-sync ansible-playbook -i "$INVENTORY" src/deploykit/ansible/playbooks/provision.yml \
-  -e "app_name=app_alpha app_domain=${ALPHA_DOMAIN} app_db_password=${ALPHA_DB_PASS}"
+  -e "app_name=app_alpha" -e "app_domain=${ALPHA_DOMAIN}" -e "app_db_password=${ALPHA_DB_PASS}" \
+  -e "{\"app_env_content\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$ALPHA_ENV")}"
 uv run --no-sync ansible-playbook -i "$INVENTORY" src/deploykit/ansible/playbooks/provision.yml \
-  -e "app_name=app_beta app_domain=${BETA_DOMAIN} app_db_password=${BETA_DB_PASS}"
+  -e "app_name=app_beta" -e "app_domain=${BETA_DOMAIN}" -e "app_db_password=${BETA_DB_PASS}" \
+  -e "{\"app_env_content\": $(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$BETA_ENV")}"
 
 echo "5. Deploying a1 (app_alpha) and b1 (app_beta)..."
 uv run --no-sync ansible-playbook -i "$INVENTORY" \
   src/deploykit/ansible/playbooks/prepare_release.yml \
   src/deploykit/ansible/playbooks/activate_release.yml \
-  -e "app_name=app_alpha app_domain=${ALPHA_DOMAIN} release_id=a1 archive_src=${A1_PATH} archive_sha256=${A1_SHA}"
+  -e "app_name=app_alpha app_domain=${ALPHA_DOMAIN} release_id=a1 allow_migrations=true archive_src=${A1_PATH} archive_sha256=${A1_SHA}"
 
 uv run --no-sync ansible-playbook -i "$INVENTORY" \
   src/deploykit/ansible/playbooks/prepare_release.yml \
   src/deploykit/ansible/playbooks/activate_release.yml \
-  -e "app_name=app_beta app_domain=${BETA_DOMAIN} release_id=b1 archive_src=${B1_PATH} archive_sha256=${B1_SHA}"
+  -e "app_name=app_beta app_domain=${BETA_DOMAIN} release_id=b1 allow_migrations=true archive_src=${B1_PATH} archive_sha256=${B1_SHA}"
 
 echo "6. Verifying distinct Nginx responses for app_alpha and app_beta..."
 uv run --no-sync ansible all -i "$INVENTORY" -b -m shell -a "

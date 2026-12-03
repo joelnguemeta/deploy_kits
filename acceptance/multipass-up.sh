@@ -39,7 +39,7 @@ multipass launch 24.04 \
   --disk 15G \
   --cloud-init "$CLOUD_INIT"
 
-VM_IP="$(multipass info "$VM_NAME" --format csv | awk -F, 'NR==2 {print $3}')"
+VM_IP="$(multipass info "$VM_NAME" --format json | python3 -c 'import json,sys; d=json.load(sys.stdin)["info"]; v=next(iter(d.values())); print(v["ipv4"][0] if v.get("ipv4") else "")')"
 if [ -z "$VM_IP" ]; then
   echo "Unable to determine IPv4 address for VM '${VM_NAME}'." >&2
   exit 1
